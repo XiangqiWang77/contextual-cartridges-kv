@@ -1,0 +1,88 @@
+# Contextual Cartridges
+
+**Where to Begin and What to Learn in KV Cache Compaction**
+
+Train a reusable KV prefix for one document while keeping the language model frozen. A query then needs only the saved keys and values. Two or more cartridges trained with the same checkpoint can be loaded together.
+
+This repository implements Algorithm 1, the four initialization and study combinations, and the three evidence-based synthesis ablations. It includes an offline CPU demo, a training CLI, evaluation tools and tests. Benchmark data, model weights and precomputed paper results are excluded.
+
+## Quick start
+
+Use Python 3.10–3.12 in a clean environment. From the repository root, run
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+python -m pip install -e '.[test]'
+cckv demo
+cckv demo --family olmo3
+python -m pytest -q
+```
+
+Both demos work offline after installation. They build tiny random transformers, fit a cache, run 12 updates on one repeated item, and check that the loss drops and the exported tensors reload exactly. The demo exercises the numerical pipeline. Its random networks have no learned language ability.
+
+## Train and query a real model
+
+These commands download a small pretrained model on first use. The included [orchard example](examples/document.txt) has a hand-written [study pool](examples/study.jsonl) so the first run is independent of generator quality.
+
+```bash
+MODEL=Qwen/Qwen3-0.6B
+cckv fit examples/document.txt --model "$MODEL" \
+  --study examples/study.jsonl --rho 0.20 --chunk-size 80 \
+  --pack 192 --steps 3 --out runs/orchard.safetensors
+
+cckv ask --model "$MODEL" --cache runs/orchard.safetensors \
+  --question 'Which irrigation system replaced the sprinkler?'
+
+cckv eval --model "$MODEL" --cache runs/orchard.safetensors \
+  --questions examples/questions.jsonl --metric f1 --out runs/predictions.jsonl
+```
+
+Three steps check the workflow. They do not establish answer quality. Use the **same checkpoint and tokenizer** for training and inference. The CLI accepts a model directory in place of the model ID. It selects CUDA when available and otherwise uses CPU.
+
+## Run the full method
+
+Start with a UTF-8 document at `data/document.txt`. The default study command uses the selected instruction model for both planning and generation. It uses `Qwen/Qwen3-Reranker-0.6B` to link passages. For the second backbone set `MODEL=allenai/Olmo-3-7B-Instruct`.
+
+```bash
+MODEL=Qwen/Qwen3-4B-Instruct-2507
+cckv study data/document.txt --model "$MODEL" --neighbors 3 \
+  --seed 42 --out runs/eb.jsonl
+cckv fit data/document.txt --model "$MODEL" --init am --rho 0.10 \
+  --study runs/eb.jsonl --steps 4096 --pack 2048 --seed 42 \
+  --out runs/document.safetensors > runs/training.jsonl
+cckv ask --model "$MODEL" --cache runs/document.safetensors \
+  --question 'What changed between the first and last observations?'
+```
+
+Study synthesis and initialization are independent. Saving the pool first allows both initializations and all four budgets to consume the same questions. Inspect the printed rejection counts and sample the JSONL before a long run. An empty pool stops the command. Very short documents may have a single anchor. For a small functional test use `--passage-size 40` or the supplied pool.
+
+### How the implementation maps to the paper
+
+| Stage | Operation | Code |
+| --- | --- | --- |
+| AM-Init, §3.2 | Prefill independent chunks of at most 4,096 tokens at their source positions. Keep the highest-mass keys and solve for values in FP32. | [am.py](cckv/am.py) |
+| Evidence linking, Eq. 4 | Treat every 512-token passage as an anchor. Score every other passage, take 3 or 4 neighbors and restore document order. | [study.py](cckv/study.py) · [lm.py](cckv/lm.py) |
+| Planning and verification, §3.3 | Select one of six Bloom levels and four knowledge types. Require exact quotes and multi-passage support for the top three levels. Deduplicate across anchors. | [study.py](cckv/study.py) |
+| Distillation, Eq. 3 | Precompute bounded-teacher top-k targets. Optimize only KV on answer tokens in isolated packed sequences. | [distill.py](cckv/distill.py) |
+| Reuse and composition, §5.6 | Export plain key/value tensors and concatenate independent prefixes on their sequence axis. | [cache.py](cckv/cache.py) |
+
+### Controlled comparisons
+
+| Method | `cckv study` | `cckv fit` |
+| --- | --- | --- |
+| Cartridges | `--pool single` | `--init first` |
+| AM-Init only | `--pool single` | `--init am` |
+| Evidence-based study only | `--pool seb` | `--init first` |
+| Contextual Cartridges | `--pool seb` | `--init am` |
+
+To ablate one step of evidence-based synthesis, add **one** of `--neighbors 0`, `--no-bloom` or `--no-filter` to `cckv study`. To export the initial cache, use `cckv fit` with `--steps 0` and omit `--study`. To classify generated questions independently of the planner, run `cckv audit runs/eb.jsonl --model "$MODEL"`.
+
+For a joint query pass multiple files after `--cache`. Each must come from the same frozen checkpoint.
+
+```bash
+cckv ask --model "$MODEL" --cache runs/first.safetensors runs/second.safetensors \
+  --question 'Which conclusion is supported by both documents?'
+```
+
+See [Evaluation and data preparation](docs/evaluation.md) for LongHealth, QASPER, MTOB, the 24-run sweep and question-level bootstrap. See [Implementation notes](docs/method.md) for numerical conventions, resource costs and limits. This is a reference implementation. It does not claim to reproduce the reported scores or include every external baseline.

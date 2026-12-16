@@ -38,7 +38,7 @@ $$
 
 The student normalizer covers the whole vocabulary. Centering by the detached teacher entropy leaves the gradient of the sparse probability-weighted cross-entropy unchanged. The reduction sums over answer positions and averages over items. A logged loss need not match another implementation with a different reduction.
 
-Single-chunk study samples isolated 2,048-token chunks with replacement. The default number of draws equals the number of chunks. Use `--draws` to vary this. No source ID enters the single-chunk prompt. The no-linking ablation keeps the anchor alone. The no-planning ablation keeps the citation schema. The no-filter ablation skips both citation checks and deduplication.
+SCart uses the [two-stage random window sampler](order.md) from §2. Windows are sampled with replacement. Use `--draws` to specify the number of attempts. No source ID enters the single-chunk prompt. The no-linking ablation keeps the anchor alone. The no-planning ablation keeps the citation schema. The no-filter ablation skips both citation checks and deduplication.
 
 ## Storage and scale
 

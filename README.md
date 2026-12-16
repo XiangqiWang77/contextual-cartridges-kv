@@ -4,7 +4,15 @@
 
 Train a reusable KV prefix for one document while keeping the language model frozen. A query then needs only the saved keys and values. Two or more cartridges trained with the same checkpoint can be loaded together.
 
-This repository implements Algorithm 1, the four initialization and study combinations, and the three evidence-based synthesis ablations. It includes an offline CPU demo, a training CLI, evaluation tools and tests. Benchmark data, model weights and precomputed paper results are excluded.
+This implementation covers Algorithm 1, the four initialization and study combinations, the three evidence-based synthesis ablations, and the paired order test in Figure 3. The repository contains an offline CPU demo, a training CLI, evaluation tools and tests. Benchmark data, model weights and precomputed paper results are excluded.
+
+## Random chunks and swap follow rate
+
+**SCart (§2)** draws an integer length uniformly from 512 to 4,096 tokens, then a start uniformly from all valid offsets at that length. The generator and teacher see only the sampled text. Windows can overlap or cross boundaries. The training pack size of 2,048 is independent of this sampling rule.
+
+**Swap follow rate (§3.1, Appendix A.1)** uses four A-minus-B logit gaps per question. For each cache subtract the reversed option order from the original order. Subtract the resulting preference on the swapped cache from that on the original cache. A positive difference scores 1, a tie 0.5, and a negative difference 0. Report 100 times the mean. A shift toward the new neighbor counts even when the top choice stays the same.
+
+[Definitions, worked example and Figure 3 commands](docs/order.md) · [Window sampler](cckv/study.py) · [Pair construction and scoring](cckv/swap.py) · [Appendix diagnostics](docs/diagnostics.md)
 
 ## Quick start
 
@@ -16,10 +24,11 @@ source .venv/bin/activate
 python -m pip install -e '.[test]'
 cckv demo
 cckv demo --family olmo3
+cckv swap-rate examples/gaps.jsonl
 python -m pytest -q
 ```
 
-Both demos work offline after installation. They build tiny random transformers, fit a cache, run 12 updates on one repeated item, and check that the loss drops and the exported tensors reload exactly. The demo exercises the numerical pipeline. Its random networks have no learned language ability.
+Both demos work offline after installation. They build tiny random transformers, fit a cache, run 12 updates on one repeated item, and check that the loss drops and the exported tensors reload exactly. Their random networks have no learned language ability. The three arithmetic examples score 1, 0.5 and 0, giving a swap follow rate of 50%.
 
 ## Train and query a real model
 
@@ -47,7 +56,7 @@ Start with a UTF-8 document at `data/document.txt`. The default study command us
 ```bash
 MODEL=Qwen/Qwen3-4B-Instruct-2507
 cckv study data/document.txt --model "$MODEL" --neighbors 3 \
-  --seed 42 --out runs/eb.jsonl
+  --seed 42 --out runs/eb.jsonl --trace runs/calls.jsonl --rankings runs/ranks.jsonl
 cckv fit data/document.txt --model "$MODEL" --init am --rho 0.10 \
   --study runs/eb.jsonl --steps 4096 --pack 2048 --seed 42 \
   --out runs/document.safetensors > runs/training.jsonl
@@ -61,18 +70,22 @@ Study synthesis and initialization are independent. Saving the pool first allows
 
 | Stage | Operation | Code |
 | --- | --- | --- |
+| SCart, §2 | Independently sample a length and a valid start per item. Keep source offsets out of the teacher input. | [study.py](cckv/study.py) |
+| Paired order test, Figure 3 | Hold the anchor and candidates fixed across caches. Score both label orders on each cache. | [swap.py](cckv/swap.py) · [swap.sh](scripts/swap.sh) |
 | AM-Init, §3.2 | Prefill independent chunks of at most 4,096 tokens at their source positions. Keep the highest-mass keys and solve for values in FP32. | [am.py](cckv/am.py) |
 | Evidence linking, Eq. 4 | Treat every 512-token passage as an anchor. Score every other passage, take 3 or 4 neighbors and restore document order. | [study.py](cckv/study.py) · [lm.py](cckv/lm.py) |
 | Planning and verification, §3.3 | Select one of six Bloom levels and four knowledge types. Require exact quotes and multi-passage support for the top three levels. Deduplicate across anchors. | [study.py](cckv/study.py) |
 | Distillation, Eq. 3 | Precompute bounded-teacher top-k targets. Optimize only KV on answer tokens in isolated packed sequences. | [distill.py](cckv/distill.py) |
 | Reuse and composition, §5.6 | Export plain key/value tensors and concatenate independent prefixes on their sequence axis. | [cache.py](cckv/cache.py) |
+| Diagnostic splits and audits, Appendices C and E | Map evidence spans, assess co-visibility, coverage, linking and Bloom profiles. | [diagnostics.py](cckv/diagnostics.py) |
+| Statistics, Appendices D–F | Bootstrap questions, compare fixed methods over seeds, and aggregate matched training runs. | [report.py](cckv/report.py) · [compare.py](cckv/compare.py) |
 
 ### Controlled comparisons
 
 | Method | `cckv study` | `cckv fit` |
 | --- | --- | --- |
-| Cartridges | `--pool single` | `--init first` |
-| AM-Init only | `--pool single` | `--init am` |
+| Cartridges | `--pool scart` | `--init first` |
+| AM-Init only | `--pool scart` | `--init am` |
 | Evidence-based study only | `--pool seb` | `--init first` |
 | Contextual Cartridges | `--pool seb` | `--init am` |
 

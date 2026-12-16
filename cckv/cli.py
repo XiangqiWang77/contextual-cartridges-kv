@@ -1,14 +1,17 @@
 """Command line entry points. Input and output paths are always supplied locally."""
 
 import argparse
+import hashlib
 import json
+import random
+import time
 from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
 
 import torch
 
-from . import lm, study
+from . import lm, study, swap
 from .am import initialize
 from .cache import Cartridge, compose
 from .demo import demo
@@ -27,15 +30,20 @@ def build_parser():
     )
     common.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     common.add_argument("--seed", type=int, default=42)
+    swap.add_commands(commands, common)
     syn = commands.add_parser("study", parents=[common], help="synthesize a reusable QA pool")
     syn.add_argument("document", type=Path)
     syn.add_argument("--out", type=Path, required=True)
-    syn.add_argument("--pool", choices=("seb", "single"), default="seb")
+    syn.add_argument("--pool", choices=("seb", "single", "scart"), default="seb")
     syn.add_argument("--reranker", default=lm.RERANKER)
     syn.add_argument("--neighbors", type=int, choices=(0, 3, 4), default=3)
     syn.add_argument("--passage-size", type=int, default=512)
     syn.add_argument("--rank-batch", type=int, default=8)
-    syn.add_argument("--draws", type=int, help="number of single-chunk draws")
+    syn.add_argument("--draws", type=int, help="SCart attempts (default one per 512 tokens)")
+    syn.add_argument("--window-min", type=int, default=512, help="SCart minimum length")
+    syn.add_argument("--window-max", type=int, default=4096, help="SCart maximum length")
+    syn.add_argument("--trace", type=Path, help="separate audit log of token ranges per call")
+    syn.add_argument("--rankings", type=Path, help="write scores for evidence-link evaluation")
     syn.add_argument("--no-bloom", action="store_true")
     syn.add_argument("--no-filter", action="store_true")
     fit = commands.add_parser("fit", parents=[common], help="initialize, distill and export KV")
@@ -49,11 +57,21 @@ def build_parser():
     fit.add_argument("--pack", type=int, default=2048)
     fit.add_argument("--top-k", type=int, default=20)
     fit.add_argument("--lr", type=float, default=0.02)
+    fit.add_argument(
+        "--measure-every", type=int, default=0, help="extra fixed-batch KD interval"
+    )
     audit = commands.add_parser("audit", parents=[common], help="post-hoc Bloom profile")
     audit.add_argument("pool", type=Path)
+    audit.add_argument("--sample", type=int, help="sample questions without replacement")
+    audit.add_argument("--reference", type=Path, help="test audit JSON for Bloom TV distance")
     for cmd in ["ask", "eval"]:
         p = commands.add_parser(cmd, parents=[common])
-        p.add_argument("--cache", type=Path, nargs="+", required=True)
+        source = p.add_mutually_exclusive_group(required=True)
+        source.add_argument("--cache", type=Path, nargs="+")
+        source.add_argument("--whole", type=Path, help="Whole KV from a document")
+        source.add_argument("--evidence-icl", type=Path, help="retrieve per question")
+        p.add_argument("--reranker", default=lm.RERANKER)
+        p.add_argument("--retrieve", type=int, default=4)
         p.add_argument("--max-new-tokens", type=int, default=128)
         if cmd == "ask":
             p.add_argument("--question", required=True)
@@ -66,15 +84,36 @@ def build_parser():
 
 def synthesize(args, model, tok):
     doc = args.document.read_text(encoding="utf-8")
-    single = args.pool == "single"
+    single = args.pool in ("single", "scart")
+    trace = [] if args.trace else None
+    rankings = [] if args.rankings else None
+    outputs = [p.resolve() for p in (args.out, args.trace, args.rankings) if p]
+    if len(set(outputs)) != len(outputs) or args.document.resolve() in outputs:
+        raise ValueError("Study pool, document and audits need distinct paths")
+    if args.rankings and (single or not args.neighbors):
+        raise ValueError("Saving rankings requires linked SEB passages")
+    started = time.perf_counter()
     if single:
-        groups = study.isolated(study.passages(tok, doc, 2048), args.seed, args.draws)
+        groups = study.isolated(
+            tok,
+            doc,
+            args.seed,
+            args.draws,
+            low=args.window_min,
+            high=args.window_max,
+        )
     else:
-        texts = study.passages(tok, doc, args.passage_size)
+        if args.draws is not None or (args.window_min, args.window_max) != (512, 4096):
+            raise ValueError("Random window settings require --pool scart or single")
         rank = None
-        if args.neighbors and len(texts) > 1:
+        if (
+            args.neighbors
+            and len(tok.encode(doc, add_special_tokens=False)) > args.passage_size
+        ):
             rank = lm.Reranker(args.reranker, args.device, args.rank_batch)
-        groups = study.link(texts, rank, args.neighbors)
+        groups = study.linked_groups(
+            tok, doc, args.passage_size, rank, args.neighbors, rankings
+        )
     # Keep generation reproducible even when loading the ranker consumes randomness.
     torch.manual_seed(args.seed)
     pool, counts = study.synthesize(
@@ -83,7 +122,17 @@ def synthesize(args, model, tok):
         plan=not args.no_bloom,
         verify=not args.no_filter,
         single=single,
+        trace=trace,
     )
+    counts["synthesis_seconds"] = time.perf_counter() - started
+    counts["protocol"] = "random_window" if single else "linked_passages"
+    counts["seed"] = args.seed
+    if single:
+        counts["length_bounds"] = [args.window_min, args.window_max]
+    if trace is not None:
+        write_lines(args.trace, trace)
+    if rankings is not None:
+        write_lines(args.rankings, rankings)
     print(json.dumps(counts))
     if not pool:
         raise SystemExit(
@@ -93,14 +142,45 @@ def synthesize(args, model, tok):
 
 
 def fit(args, model, tok):
+    if args.measure_every < 0:
+        raise ValueError("Measurement interval cannot be negative")
     if args.steps < 0 or (args.steps and args.study is None):
         raise SystemExit("Provide --study with training, or set --steps 0")
     pool = [study.Study(**r) for r in read_lines(args.study)] if args.steps else []
     doc = args.document.read_text(encoding="utf-8")
+    inputs = [
+        doc,
+        [asdict(p) for p in pool],
+        args.rho,
+        args.seed,
+        args.pack,
+        args.steps,
+        args.top_k,
+        args.lr,
+        args.model,
+        args.measure_every,
+    ]
+    stream_id = hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+    if model.device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(model.device)
+        torch.cuda.synchronize(model.device)
+    start = time.perf_counter()
     cache = initialize(model, tok, doc, args.rho, args.chunk_size, args.init)
+    if model.device.type == "cuda":
+        torch.cuda.synchronize(model.device)
+    init_seconds = time.perf_counter() - start
     print(
         json.dumps(
-            {"slots": cache.slots, "next_position": cache.next_position, "items": len(pool)}
+            {
+                "slots": cache.slots,
+                "next_position": cache.next_position,
+                "items": len(pool),
+                "init": args.init,
+                "rho": args.rho,
+                "seed": args.seed,
+                "stream": stream_id,
+                "init_seconds": init_seconds,
+            }
         )
     )
     if args.steps:
@@ -114,40 +194,95 @@ def fit(args, model, tok):
             top_k=args.top_k,
             lr=args.lr,
             seed=args.seed,
+            measure_every=args.measure_every,
             log=lambda record: print(json.dumps(record), flush=True),
         )
+        if model.device.type == "cuda":
+            print(
+                json.dumps(
+                    {"peak_allocated_gb": torch.cuda.max_memory_allocated(model.device) / 1e9}
+                )
+            )
     cache.save(args.out, dtype=model.dtype)
 
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
+    if args.command in ("swap-prepare", "swap-rate"):
+        return swap.offline(args)
     if args.command == "demo":
         print(json.dumps(demo(args.family)))
         return
     torch.manual_seed(args.seed)
     model, tok = lm.load(args.model, args.device)
+    if args.command == "swap":
+        return swap.run(args, model, tok)
     if args.command == "study":
         return synthesize(args, model, tok)
     if args.command == "fit":
         return fit(args, model, tok)
     if args.command == "audit":
+        from .diagnostics import bloom_profile
+
         counts = Counter()
-        for item in read_lines(args.pool):
+        rows = read_lines(args.pool)
+        if args.sample is not None:
+            if not 1 <= args.sample <= len(rows):
+                raise ValueError("Requested audit sample exceeds available questions")
+            rows = random.Random(args.seed).sample(rows, args.sample)
+        for item in rows:
             level = lm.complete(
-                model, tok, study.AUDIT + item["question"], limit=12, sample=False
+                model,
+                tok,
+                study.AUDIT + item.get("audit_question", item["question"]),
+                limit=12,
+                sample=False,
             )
             counts[level if level in study.LEVELS else "unclassified"] += 1
-        print(json.dumps(counts))
+        reference = (
+            json.loads(args.reference.read_text(encoding="utf-8"))["counts"]
+            if args.reference
+            else None
+        )
+        print(json.dumps({"counts": dict(counts), **bloom_profile(counts, reference)}))
         return
-    cache = compose([Cartridge.load(path) for path in args.cache]).to(model.device)
+    rows = (
+        [{"question": args.question}] if args.command == "ask" else read_lines(args.questions)
+    )
+    if not rows or args.max_new_tokens < 1:
+        raise ValueError("Supply questions and a positive response budget")
+    if args.cache:
+        cache = compose([Cartridge.load(path) for path in args.cache]).to(model.device)
+    else:
+        doc = (args.whole or args.evidence_icl).read_text(encoding="utf-8")
+        limit = (
+            model.config.max_position_embeddings
+            - args.max_new_tokens
+            - max(len(lm.prompt_ids(tok, r["question"])) for r in rows)
+        )
+        if args.whole:
+            ids = tok.encode(doc, add_special_tokens=False)
+            cache = lm.whole_kv(model, lm.head_tail(ids, limit))
+        else:
+            if args.retrieve < 1:
+                raise ValueError("Select at least one passage")
+            passages = study.passages(tok, doc)
+            rank = lm.Reranker(args.reranker, args.device)
 
     def predict(q):
-        return lm.answer(model, tok, cache, q, args.max_new_tokens)
+        if args.evidence_icl:
+            scores = rank(q, passages)
+            best = sorted(range(len(passages)), key=lambda i: -scores[i])[: args.retrieve]
+            text = "\n\n".join(passages[i] for i in sorted(best))
+            ids = tok.encode(text, add_special_tokens=False)
+            prefix = lm.whole_kv(model, lm.head_tail(ids, limit))
+        else:
+            prefix = cache
+        return lm.answer(model, tok, prefix, q, args.max_new_tokens)
 
     if args.command == "ask":
         print(predict(args.question))
     else:
-        rows = read_lines(args.questions)
         for row in rows:
             row["prediction"] = predict(row["question"])
         value = score(rows, args.metric)

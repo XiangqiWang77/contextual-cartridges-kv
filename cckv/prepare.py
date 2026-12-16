@@ -28,9 +28,20 @@ def longhealth(path):
                 + "\nCopy exactly one option inside <answer> and </answer>."
             )
             questions.append(
-                {"question": prompt, "options": options, "references": [q["correct"]]}
+                {
+                    "question": prompt,
+                    "audit_question": q["question"],
+                    "options": options,
+                    "references": [q["correct"]],
+                    **annotations(q),
+                }
             )
         yield key, document, questions
+
+
+def annotations(row):
+    """Optional annotations must refer to the final, assembled document text."""
+    return {k: row[k] for k in ("gold_spans", "gold_passages", "gold_paragraphs") if k in row}
 
 
 def qasper(path, test):
@@ -38,7 +49,7 @@ def qasper(path, test):
     if test.suffix == ".parquet":
         import pyarrow.parquet as pq
 
-        records = pq.read_table(test, columns=["paper_id", "question", "answer"]).to_pylist()
+        records = pq.read_table(test).to_pylist()
     else:
         records = read_lines(test)
     grouped = defaultdict(list)
@@ -46,7 +57,12 @@ def qasper(path, test):
         question = row["question"] + "\nGive a concise answer inside <answer> and </answer>."
         ref = row["answer"]
         grouped[str(row["paper_id"])].append(
-            {"question": question, "references": ref if isinstance(ref, list) else [ref]}
+            {
+                "question": question,
+                "audit_question": row["question"],
+                "references": ref if isinstance(ref, list) else [ref],
+                **annotations(row),
+            }
         )
     for i, (paper_id, questions) in enumerate(grouped.items(), 1):
         paper = papers[paper_id]
@@ -63,6 +79,7 @@ def mtob(path, test, words):
             "question": "Translate from Kalamang to English. Give only the translation.\n"
             + row["original"],
             "references": [row["ground_truth"]],
+            **annotations(row),
         }
         for row in read(test)
     ]

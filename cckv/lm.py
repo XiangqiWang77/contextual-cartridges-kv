@@ -1,7 +1,9 @@
 """Local inference adapters for the planner, generator, reranker and frozen LM."""
 
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer, GenerationConfig
+from transformers import AutoModelForCausalLM, AutoTokenizer, DynamicCache, GenerationConfig
+
+from .cache import Cartridge
 
 QWEN = "Qwen/Qwen3-4B-Instruct-2507"
 OLMO = "allenai/Olmo-3-7B-Instruct"
@@ -113,3 +115,28 @@ def answer(model, tokenizer, cartridge, question, limit=128):
         ids = [token]
         output.append(token)
     return tokenizer.decode(output, skip_special_tokens=True).strip()
+
+
+def head_tail(ids, limit):
+    """Whole KV uses the head and tail only if the document exceeds the available space."""
+    if limit < 1:
+        raise ValueError("The prompt leaves no space for document tokens")
+    if len(ids) <= limit:
+        return ids
+    half = limit // 2
+    return ids[: limit - half] + (ids[-half:] if half else [])
+
+
+@torch.no_grad()
+def whole_kv(model, ids):
+    """Contiguous prefill with inter-block attention, distinct from independent AM chunks."""
+    cache = DynamicCache()
+    for start in range(0, len(ids), 4096):
+        model.model(
+            input_ids=torch.tensor([ids[start : start + 4096]], device=model.device),
+            past_key_values=cache,
+            use_cache=True,
+        )
+    return Cartridge(
+        [(s.keys, s.values) for s in cache.layers], len(ids), model.config.model_type
+    )

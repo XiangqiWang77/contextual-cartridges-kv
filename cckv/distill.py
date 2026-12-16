@@ -1,6 +1,7 @@
 """Bounded-teacher distillation on answer positions, with a shared trainable prefix."""
 
 import random
+import time
 from dataclasses import dataclass
 
 import torch
@@ -125,6 +126,7 @@ def train(
     lr=0.02,
     seed=42,
     log=None,
+    measure_every=0,
 ):
     """Update only Z. The caller can save or query the same cartridge afterwards."""
     if steps < 1 or lr <= 0:
@@ -135,7 +137,19 @@ def train(
     cartridge.to(model.device, torch.float32)
     optimizer = torch.optim.Adam(cartridge.parameters(), lr=lr, foreach=False)
     history = []
+    if measure_every:
+        # Use an independent iterator so measurements cannot advance the training stream.
+        probe = next(batches(targets, pack, seed))
+
+        @torch.no_grad()
+        def measure(updates):
+            value = loss(model, cartridge, probe).item()
+            if log is not None:
+                log({"updates": updates, "probe_kd": value})
+
+        measure(0)
     for step in range(1, steps + 1):
+        started = time.perf_counter()
         batch = next(stream)
         optimizer.zero_grad(set_to_none=True)
         cost = loss(model, cartridge, batch)
@@ -148,11 +162,14 @@ def train(
             log(
                 {
                     "step": step,
+                    "update_seconds": time.perf_counter() - started,
                     "loss": history[-1],
                     "tokens": sum(len(t.inputs) for t in batch),
                     "answers": len(batch),
                     "supervised": sum(len(t.indices) for t in batch),
                 }
             )
+        if measure_every and (step % measure_every == 0 or step == steps):
+            measure(step)
     optimizer.zero_grad(set_to_none=True)
     return history

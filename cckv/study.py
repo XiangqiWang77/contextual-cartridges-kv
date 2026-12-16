@@ -1,6 +1,7 @@
 """Evidence-based self-study. Gold questions and answers never enter synthesis."""
 
 import json
+import math
 import random
 import re
 import unicodedata
@@ -18,8 +19,8 @@ distinct passages. Explain which facts support your choice in one sentence.
 Return only a JSON object with string fields "level", "type" and "reason"."""
 
 GENERATOR = """Use only the numbered passages as evidence. Write one {task} question
-and an answer under 20 words. The question must make sense without seeing the passage numbers.
-Copy a short, exact supporting quote of 3 to 8 consecutive words per cited passage.
+and its answer. The question must make sense without seeing the passage numbers.
+Quote each supporting span verbatim with its passage ID.
 Preserve spelling, case and punctuation. Never use ellipses or join fragments.{gate}
 Return only JSON in this form
 {{"question":"...", "answer":"...", "citations":[{{"passage":0,"span":"exact supporting words"}}]}}
@@ -47,12 +48,16 @@ def passages(tokenizer, document, size=512):
     return [document[a:b] for a, b in zip(cuts, cuts[1:] + [len(document)])]
 
 
-def link(texts, rank, neighbors=3):
+def link(texts, rank, neighbors=3, rankings=None):
     """Eq. (4). Rank without the anchor, then restore source order."""
     for anchor, text in enumerate(texts):
         others = [i for i in range(len(texts)) if i != anchor]
         if neighbors and others:
-            scores = rank(text, [texts[i] for i in others])
+            scores = list(rank(text, [texts[i] for i in others]))
+            if rankings is not None:
+                rankings.append(
+                    {"anchor": anchor, "scores": dict(zip(others, scores, strict=True))}
+                )
             ordered = sorted(zip(others, scores, strict=True), key=lambda pair: -pair[1])
             group = [anchor] + [i for i, _ in ordered[:neighbors]]
         else:
@@ -103,11 +108,21 @@ class Study:
     passage_ids: list = field(default_factory=list)
 
 
-def synthesize(groups, generate, *, plan=True, verify=True, single=False):
+class Evidence(dict):
+    """Text keyed by local IDs. Ranges are only for post-hoc diagnostics."""
+
+    def __init__(self, passages, ranges):
+        super().__init__(passages)
+        self.ranges = ranges
+
+
+def synthesize(groups, generate, *, plan=True, verify=True, single=False, trace=None):
     """Algorithm 1, one candidate per anchor. Discard invalid model output explicitly."""
     seen, pool, counts = set(), [], Counter()
     for group in groups:
         counts["attempted"] += 1
+        if trace is not None:
+            trace.append({"ranges": group.ranges, "item": None})
         source = "\n\n".join(f"[{i}] {s}" for i, s in group.items())
         level = kind = ""
         if plan and not single:
@@ -160,6 +175,8 @@ def synthesize(groups, generate, *, plan=True, verify=True, single=False):
                 counts["duplicate"] += 1
                 continue
         seen.add(normalize(x))
+        if trace is not None:
+            trace[-1]["item"] = len(pool)
         pool.append(
             Study(
                 x.strip(),
@@ -167,16 +184,39 @@ def synthesize(groups, generate, *, plan=True, verify=True, single=False):
                 "\n\n".join(group.values()),
                 level,
                 kind,
-                obj.get("citations", []),
-                list(group),
+                [] if single else obj.get("citations", []),
+                [] if single else list(group),
             )
         )
         counts["accepted"] += 1
     return pool, dict(counts)
 
 
-def isolated(texts, seed, draws=None):
-    """SCart. The generator and bounded teacher receive no source offsets."""
+def random_windows(n, seed, draws, low=512, high=4096):
+    """Section 2. Independent half-open token ranges, uniform length THEN uniform start."""
+    if n < 1 or draws < 1 or not 1 <= low <= high:
+        raise ValueError("Require a nonempty document, positive draws and 1 <= low <= high")
     rng = random.Random(seed)
-    for _ in range(len(texts) if draws is None else draws):
-        yield {"0": rng.choice(texts)}
+    for _ in range(draws):
+        length = rng.randint(min(n, low), min(n, high))
+        start = rng.randint(0, n - length)
+        yield start, start + length
+
+
+def isolated(tokenizer, document, seed, draws=None, *, low=512, high=4096):
+    """SCart. Preserve repeated occurrences and allow windows across any boundary."""
+    ids = tokenizer.encode(document, add_special_tokens=False)
+    if draws is None:
+        draws = math.ceil(len(ids) / 512)  # match the default number of SEB anchors
+    for start, end in random_windows(len(ids), seed, draws, low, high):
+        text = tokenizer.decode(ids[start:end], clean_up_tokenization_spaces=False)
+        yield Evidence({"0": text}, [[start, end]])
+
+
+def linked_groups(tokenizer, document, size, rank, neighbors, rankings=None):
+    """Record every evidence group, including calls later filtered out of the pool."""
+    texts = passages(tokenizer, document, size)
+    n = len(tokenizer.encode(document, add_special_tokens=False))
+    for group in link(texts, rank, neighbors, rankings):
+        ranges = [[int(i) * size, min(n, (int(i) + 1) * size)] for i in group]
+        yield Evidence(group, ranges)

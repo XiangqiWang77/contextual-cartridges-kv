@@ -112,3 +112,66 @@ def test_local_benchmark_conversion(tmp_path):
     q.write_text('[{"original":"Input","ground_truth":"Translation"}]')
     _, text, items = next(mtob(raw, q, words))
     assert text == "grammar\n\nword list" and items[0]["references"] == ["Translation"]
+
+
+def test_whole_kv_and_query_time_retrieval(tmp_path, monkeypatch, capsys):
+    from cckv.demo import ByteTokenizer
+
+    model = tiny("qwen3")
+    tok = ByteTokenizer()
+    src = tmp_path / "doc"
+    src.write_text("North\nSouth")
+    monkeypatch.setattr(cli.lm, "load", lambda *_: (model, tok))
+    monkeypatch.setattr(cli.lm, "answer", lambda m, t, z, q, n: str(z.slots))
+    cli.main(["ask", "--whole", str(src), "--question", "How?"])
+    assert capsys.readouterr().out.strip() == "11"
+    monkeypatch.setattr(cli.study, "passages", lambda *_: ["North", "Southern"])
+    seen = []
+
+    def rank(query, candidates):
+        seen.append(query)
+        return [0, 1]
+
+    monkeypatch.setattr(cli.lm, "Reranker", lambda *_: rank)
+    cli.main(["ask", "--evidence-icl", str(src), "--retrieve", "1", "--question", "How?"])
+    assert capsys.readouterr().out.strip() == "8" and seen == ["How?"]
+
+
+def test_seb_trace_from_ranked_groups(tmp_path, monkeypatch):
+    from cckv.demo import ByteTokenizer
+
+    class Tok(ByteTokenizer):
+        def __call__(self, s, **kwargs):
+            return {"offset_mapping": [(i, i + 1) for i in range(len(s))]}
+
+    src, pool, trace, rankings = [tmp_path / f for f in ("doc", "pool", "trace", "ranks")]
+    src.write_text("abcdefgh")
+    monkeypatch.setattr(cli.lm, "load", lambda *_: (None, Tok()))
+    monkeypatch.setattr(cli.lm, "Reranker", lambda *_: lambda anchor, others: [1] * len(others))
+    answer = {
+        "question": "Name?",
+        "answer": "abcd",
+        "citations": [{"passage": 0, "span": "abcd"}],
+    }
+    monkeypatch.setattr(cli.lm, "complete", lambda *_: json.dumps(answer))
+    cli.main(
+        [
+            "study",
+            str(src),
+            "--passage-size",
+            "4",
+            "--no-bloom",
+            "--out",
+            str(pool),
+            "--trace",
+            str(trace),
+            "--rankings",
+            str(rankings),
+        ]
+    )
+    assert len(read_lines(pool)) == 1
+    assert read_lines(trace) == [{"ranges": [[0, 4], [4, 8]], "item": i} for i in (0, None)]
+    assert read_lines(rankings) == [
+        {"anchor": 0, "scores": {"1": 1}},
+        {"anchor": 1, "scores": {"0": 1}},
+    ]

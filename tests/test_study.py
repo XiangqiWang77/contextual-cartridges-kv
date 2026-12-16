@@ -2,6 +2,7 @@ import json
 
 import pytest
 
+from cckv.demo import ByteTokenizer
 from cckv.study import grounded, isolated, link, passages, synthesize
 
 GROUP = {"0": "Oak grew 3 cm.", "2": "Birch grew 8 cm."}
@@ -91,5 +92,5 @@ def test_position_free_single_chunk_and_exact_source_substrings():
 
     texts = passages(tokenizer, raw, 2)
     assert "".join(texts) == raw
-    draws = list(isolated(texts, 42, 8))
+    draws = list(isolated(ByteTokenizer(), raw, 42, 8))
     assert len(draws) == 8 and all(list(x) == ["0"] for x in draws)

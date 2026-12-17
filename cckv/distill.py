@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import torch
 
 from .lm import prompt_ids
+from .study import scart_context
 
 
 @dataclass
@@ -23,8 +24,16 @@ def teacher_target(model, tokenizer, item, top_k=20):
     if top_k < 1:
         raise ValueError("top_k must be positive")
     prompt = prompt_ids(tokenizer, item.question)
-    teacher = prompt_ids(tokenizer, item.evidence + "\n\n" + item.question)
-    answer = tokenizer.encode(item.answer, add_special_tokens=False)
+    if item.scart:
+        # Replay B's exact input, including the system role. Never replay A's seed.
+        system = scart_context(item.evidence, item.scart["dataset"], item.scart["patients"])
+        teacher = prompt_ids(tokenizer, item.question, system=system)
+        answer = item.scart["answer_ids"]
+        if tokenizer.decode(answer, skip_special_tokens=True) != item.answer:
+            raise ValueError("SCart token mismatch. Reuse the generator's tokenizer and pool.")
+    else:
+        teacher = prompt_ids(tokenizer, item.evidence + "\n\n" + item.question)
+        answer = tokenizer.encode(item.answer, add_special_tokens=False)
     if not prompt or not answer or not teacher:
         raise ValueError("Empty prompt or answer")
     ids = torch.tensor([teacher + answer[:-1]], device=model.device)
@@ -33,7 +42,7 @@ def teacher_target(model, tokenizer, item, top_k=20):
     return Target(prompt + answer[:-1], len(prompt) - 1, indices.cpu(), values.cpu())
 
 
-def batches(pool, capacity, seed):
+def batches(pool, capacity, seed, *, reuse=True):
     """Pack intact items from a shuffled stream. Carry overflow into the next step."""
     if not pool or any(not 0 < len(t.inputs) <= capacity for t in pool):
         raise ValueError("Empty pool or a QA item exceeds the pack size")
@@ -49,6 +58,10 @@ def batches(pool, capacity, seed):
                 packed, used = [], 0
             packed.append(target)
             used += length
+        if not reuse:
+            if packed:
+                yield packed
+            return
 
 
 def masks(lengths, slots, window, device, dtype):
@@ -89,7 +102,9 @@ def student_logits(model, cartridge, packed):
     return model(
         input_ids=torch.tensor([tokens], device=model.device),
         position_ids=(local + cartridge.next_position)[None],
-        attention_mask=attention,
+        attention_mask=attention["full_attention"]
+        if model.config.model_type == "llama"
+        else attention,
         past_key_values=cartridge.as_cache(model),
         use_cache=True,
         logits_to_keep=torch.tensor(positions, device=model.device),
@@ -127,19 +142,37 @@ def train(
     seed=42,
     log=None,
     measure_every=0,
+    packs_per_step=1,
+    reuse=True,
+    truncate_answer=False,
 ):
     """Update only Z. The caller can save or query the same cartridge afterwards."""
-    if steps < 1 or lr <= 0:
+    if steps < 1 or lr <= 0 or packs_per_step < 1:
         raise ValueError("Training requires positive steps and learning rate")
     model.eval().requires_grad_(False)
     targets = [teacher_target(model, tokenizer, item, top_k) for item in pool]
-    stream = batches(targets, pack, seed)
+    if truncate_answer:
+        for target in targets:
+            if target.start >= pack:
+                raise ValueError("A user message alone exceeds the pack size")
+            if len(target.inputs) > pack:
+                target.inputs = target.inputs[:pack]
+                target.indices = target.indices[: pack - target.start]
+                target.log_probs = target.log_probs[: pack - target.start]
+    if not reuse:
+        available = sum(1 for _ in batches(targets, pack, seed, reuse=False))
+        if available < steps * packs_per_step:
+            raise ValueError(
+                f"Single pass has {available} packs, need {steps * packs_per_step}. "
+                "Generate more conversations or lower the step count."
+            )
+    stream = batches(targets, pack, seed, reuse=reuse)
     cartridge.to(model.device, torch.float32)
     optimizer = torch.optim.Adam(cartridge.parameters(), lr=lr, foreach=False)
     history = []
     if measure_every:
         # Use an independent iterator so measurements cannot advance the training stream.
-        probe = next(batches(targets, pack, seed))
+        probe = next(batches(targets, pack, seed, reuse=reuse))
 
         @torch.no_grad()
         def measure(updates):
@@ -150,18 +183,26 @@ def train(
         measure(0)
     for step in range(1, steps + 1):
         started = time.perf_counter()
-        batch = next(stream)
         optimizer.zero_grad(set_to_none=True)
-        cost = loss(model, cartridge, batch)
-        if not torch.isfinite(cost):
-            raise FloatingPointError(f"Non-finite loss at step {step}")
-        cost.backward()
+        batch = []
+        total = 0.0
+        for _ in range(packs_per_step):
+            packed = next(stream)
+            cost = loss(model, cartridge, packed) / packs_per_step
+            if not torch.isfinite(cost):
+                raise FloatingPointError(f"Non-finite loss at step {step}")
+            cost.backward()
+            total += cost.item()
+            batch.extend(packed)
         optimizer.step()
-        history.append(cost.item())
+        history.append(total)
         if log is not None:
+            if model.device.type == "cuda":
+                torch.cuda.synchronize(model.device)
             log(
                 {
                     "step": step,
+                    "packs": packs_per_step,
                     "update_seconds": time.perf_counter() - started,
                     "loss": history[-1],
                     "tokens": sum(len(t.inputs) for t in batch),

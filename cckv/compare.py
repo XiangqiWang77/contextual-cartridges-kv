@@ -7,7 +7,8 @@ from pathlib import Path
 from statistics import mean, median
 
 from .evaluate import read_lines
-from .report import BUDGETS
+from .report import BUDGETS, validate_scart
+from .seeds import PROTOCOL
 
 HORIZONS = (64, 128, 256, 512, 1024, 2048)
 VARIANTS = {
@@ -56,6 +57,9 @@ def matched_report(roots, pool):
     for root in roots:
         for budget in BUDGETS:
             folder = root / "42" / pool / budget
+            if pool == "single":
+                for method in ("first", "am"):
+                    validate_scart(folder / method)
             pairs.append(
                 convergence(*(read_lines(folder / m / "train.jsonl") for m in ("first", "am")))
             )
@@ -76,6 +80,8 @@ def across_settings(reports):
 
     cells = []
     for rows in reports:
+        if any(r["pool"] == "single" and r.get("protocol") != PROTOCOL for r in rows):
+            raise ValueError("Legacy or generic baseline in input reports")
         if len(rows) != 4 or len({(r["metric"], r["questions"]) for r in rows}) != 1:
             raise ValueError("Each report needs four variants on one model/task")
         by_method = {VARIANTS[r["pool"], r["init"]]: r for r in rows}

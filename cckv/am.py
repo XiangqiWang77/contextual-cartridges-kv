@@ -97,17 +97,25 @@ def prefill_chunk(model, tokens, start, keep):
 
 
 @torch.no_grad()
-def initialize(model, tokenizer, document, rho=0.1, chunk_size=4096, method="am"):
+def initialize(
+    model, tokenizer, document, rho=0.1, chunk_size=4096, method="am", *, slots=None
+):
     if not 0 < rho <= 1:
         raise ValueError("rho must be in (0, 1]")
-    if model.config.model_type not in {"qwen3", "olmo3"}:
+    if slots is not None and method != "first":
+        raise ValueError("Fixed slot counts are for First-k only")
+    if model.config.model_type not in {"qwen3", "olmo3"} and not (
+        method == "first" and model.config.model_type == "llama"
+    ):
         raise ValueError("AM projection supports Qwen3 and OLMo3")
     model.eval().requires_grad_(False)
     ids = tokenizer.encode(document, add_special_tokens=False)
     if not ids:
         raise ValueError("Empty document")
     if method == "first":
-        length = math.ceil(rho * len(ids))
+        length = math.ceil(rho * len(ids)) if slots is None else slots
+        if not 1 <= length <= len(ids):
+            raise ValueError("First-k needs at least k source tokens")
         cache = DynamicCache()
         model.model(
             input_ids=torch.tensor([ids[:length]], device=model.device),

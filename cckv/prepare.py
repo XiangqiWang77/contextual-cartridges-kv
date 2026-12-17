@@ -107,6 +107,9 @@ def main():
     for key, document, questions in docs:
         folder = args.out / key
         folder.mkdir(parents=True, exist_ok=True)
+        (folder / "dataset.json").write_text(
+            json.dumps({"dataset": args.dataset}), encoding="utf-8"
+        )
         (folder / "document.txt").write_text(document, encoding="utf-8")
         write_lines(folder / "questions.jsonl", questions)
         print(key, len(questions))

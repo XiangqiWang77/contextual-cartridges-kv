@@ -14,6 +14,13 @@ if [[ -e "$out" ]]; then
   echo 'Output directory exists. Choose a new directory to keep study pools separate.' >&2
   exit 2
 fi
+case "$metric" in
+  accuracy) dataset=longhealth ;;
+  f1) dataset=qasper ;;
+  chrf) dataset=mtob ;;
+  *) echo 'Choose accuracy, f1 or chrf' >&2; exit 2 ;;
+esac
+python -m cckv.seeds
 mkdir -p "$out"
 for seed in 42 43 44; do
   budgets=(0.10)
@@ -21,16 +28,22 @@ for seed in 42 43 44; do
   for pool in seb single; do
     root="$out/$seed/$pool"
     mkdir -p "$root"
-    cckv study "$doc/document.txt" --model "$model" --pool "$pool" --seed "$seed" \
+    expected=seb
+    settings=(--pool seb)
+    if [[ $pool == single ]]; then
+      expected=scart
+      settings=(--pool scart --scart-seeds five --dataset "$dataset")
+    fi
+    python -m cckv study "$doc/document.txt" --model "$model" "${settings[@]}" --seed "$seed" \
       --trace "$root/calls.jsonl" --out "$root/pool.jsonl" > "$root/counts.json"
     for rho in "${budgets[@]}"; do
       for init in am first; do
         run="$root/$rho/$init"
         mkdir -p "$run"
-        cckv fit "$doc/document.txt" --model "$model" --study "$root/pool.jsonl" \
+        python -m cckv fit --expect-pool "$expected" "$doc/document.txt" --model "$model" --study "$root/pool.jsonl" \
           --init "$init" --rho "$rho" --seed "$seed" --measure-every "${MEASURE_EVERY:-0}" --out "$run/z.safetensors" \
           > "$run/train.jsonl"
-        cckv eval --model "$model" --cache "$run/z.safetensors" --metric "$metric" \
+        python -m cckv eval --model "$model" --cache "$run/z.safetensors" --metric "$metric" \
           --questions "$doc/questions.jsonl" --out "$run/predictions.jsonl" > "$run/score.json"
       done
     done

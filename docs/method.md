@@ -22,13 +22,13 @@ AM-Init retains $\sum_i\lceil\rho n_i\rceil$ slots. First-k retains $\lceil\rho 
 
 A fast tokenizer maps token boundaries to source character offsets. After ranking, the generator sees numbered passages in document order. The planner selects a cell according to available evidence. There is no fixed quota for each level. Analyze, Evaluate and Create require at least two distinct cited passages. Quotes are compared literally within the cited passage. The question deduplication key normalizes Unicode, whitespace, case and terminal punctuation.
 
-The generator receives the planned cell and one evidence group. The teacher sees the group text, question and previous answer tokens. The student sees a shared KV prefix, the question and previous answer tokens. The prompt's last token predicts the first answer token. A block-causal mask isolates packed items, resets positions and respects native sliding windows. An update packs complete QA items up to the token cap, carries overflow forward and refuses to truncate oversized items.
+The generator receives the planned cell and one evidence group. The teacher sees the group text, question and previous answer tokens. The student sees a shared KV prefix, the question and previous answer tokens. The prompt's last token predicts the first answer token. A block-causal mask isolates packed items, resets positions and respects native sliding windows. By default, an update packs complete QA items up to the token cap, carries overflow forward and refuses to truncate oversized items.
 
 Verification proves quote provenance only. A supported quote can accompany an incorrect inference. Inspect the accepted study items. Never use a compressed cache alone to make clinical decisions.
 
 ## Implementation choices
 
-The brief algorithm leaves several training and decoding choices open. Defaults here use Adam with a constant learning rate of 0.02, teacher top-k of 20, seed 42, and FP32 trainable KV. Synthesis uses temperature 0.6, top-p 0.95 and sampling top-k 20. Inference and post-hoc auditing are greedy.
+The brief algorithm leaves several training and decoding choices open. Defaults here use Adam with a constant learning rate of 0.02, teacher top-k of 20, seed 42, and FP32 trainable KV. SEB synthesis uses temperature 0.6, top-p 0.95 and sampling top-k 20. Inference and post-hoc auditing are greedy.
 
 For a teacher top-k set $I$ with retained mass $m$, the loss per answer position is
 
@@ -38,7 +38,7 @@ $$
 
 The student normalizer covers the whole vocabulary. Centering by the detached teacher entropy leaves the gradient of the sparse probability-weighted cross-entropy unchanged. The reduction sums over answer positions and averages over items. A logged loss need not match another implementation with a different reduction.
 
-SCart uses the [two-stage random window sampler](order.md) from §2. Windows are sampled with replacement. Use `--draws` to specify the number of attempts. No source ID enters the single-chunk prompt. The no-linking ablation keeps the anchor alone. The no-planning ablation keeps the citation schema. The no-filter ablation skips both citation checks and deduplication.
+SCart uses the [two-stage random window sampler](order.md) from §2 and the [five-family, two-speaker protocol](cartridges.md). A samples at temperature 0.6 with no top-k or nucleus restriction. B decodes greedily. Windows are sampled with replacement. Use `--draws` to specify the number of attempts. No source ID enters the single-chunk prompt. The no-linking ablation keeps the anchor alone. The no-planning ablation keeps the citation schema. The no-filter ablation skips both citation checks and deduplication.
 
 ## Storage and scale
 

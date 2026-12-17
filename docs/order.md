@@ -8,7 +8,7 @@ Section 2 defines the training sampler. Section 3.1 and Appendix A.1 define a se
 
 1. Draw an **integer length** $L$ uniformly from $512,\ldots,\min(4096,n)$.
 2. Draw an **integer start** $S$ uniformly from $0,\ldots,n-L$.
-3. Use the contiguous slice `ids[S:S+L]`. The last possible window ends at $n$. Decode only that slice for synthesis and teacher context. Omit offsets, passage labels and document positions from both prompts.
+3. Use the contiguous slice `ids[S:S+L]`. The last possible window ends at $n$. Use that slice as the source in both chats and teacher replay. The optional corpus description is shared. Omit offsets, passage labels and document positions from both prompts.
 
 For $n\ge4096$, each allowed length has probability $1/3585$ and a particular start-length pair has probability $1/[3585(n-L+1)]$. Sampling all possible intervals with equal probability would overweight shorter lengths. The sampler draws with replacement, so windows may repeat, overlap, or straddle any fixed boundary. Identical text at different starts keeps its multiplicity.
 
@@ -21,7 +21,7 @@ cckv study data/document.txt --model "$MODEL" --pool scart --seed 42 \
   --out runs/scart.jsonl --trace runs/calls.jsonl
 ```
 
-`--pool single` is an alias used by the sweep. Pools generated with the old fixed-block sampler must be regenerated for this protocol. For each attempted call, the optional local trace records half-open token ranges and the zero-based accepted item index, or `null` on rejection. The trainer reads only the study file.
+`--pool single` aliases `--pool scart`. Both use [five seed families](cartridges.md) by default. Regenerate pools made with the old fixed-block sampler or the joint JSON generator. For each attempted call, the optional local trace records half-open token ranges and the zero-based accepted item index, or `null` on rejection. The trainer reads only the study file.
 
 For a download-free check of the sampler run
 

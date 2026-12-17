@@ -4,7 +4,7 @@
 
 Supply local benchmark files under their original terms. Each prepared directory has a UTF-8 `document.txt` and a held-out `questions.jsonl`. Each question record has a string `question`, an array of reference strings `references` and, for multiple choice, the option strings in `options`. Use the study and fit commands with the document only. Gold questions are read by evaluation.
 
-A hand-written study file may contain just `question`, `answer` and `evidence` as strings. The generated files also include `level`, `kind`, `citations` and `passage_ids`. The fit command trusts an externally supplied pool. It never verifies that a hand-written file came from the indicated source.
+A hand-written study file may contain just `question`, `answer` and `evidence` as strings. The generated files also include `level`, `kind`, `citations` and `passage_ids`. SCart adds the seed family, variant, dataset profile, revision and generated answer IDs under `scart`. The [baseline guide](cartridges.md) describes the checks performed by `--expect-pool`. The fit command accepts externally supplied pools when no specific protocol is requested. It never verifies that a hand-written file came from the indicated source.
 
 ## Dataset adapters
 

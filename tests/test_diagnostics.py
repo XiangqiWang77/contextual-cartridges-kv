@@ -88,11 +88,11 @@ def test_link_metrics_and_bloom_percentage_points():
     assert result["tv_pp"] == 25
 
 
-def test_scart_cli_uses_random_windows_and_separate_trace(tmp_path, monkeypatch):
+def test_scart_cli_uses_random_windows_and_separate_trace(tmp_path, monkeypatch, fake_bank):
     src, pool, log = [tmp_path / x for x in ("src", "qa", "trace")]
     src.write_text("abcde" * 1000)
     monkeypatch.setattr(cli.lm, "load", lambda *_: (None, ByteTokenizer()))
-    monkeypatch.setattr(cli.lm, "complete", lambda *a: '{"question":"Which?","answer":"ok"}')
+    monkeypatch.setattr(cli.lm, "generate_turn", lambda *a: ("ok", [111, 107]))
     for name in ("single", "scart"):
         cli.main(["study", str(src), "--pool", name, "--trace", str(log), "--out", str(pool)])
         rows, ranges = read_lines(pool), read_lines(log)
@@ -102,6 +102,7 @@ def test_scart_cli_uses_random_windows_and_separate_trace(tmp_path, monkeypatch)
             a, b = ranges[i]["ranges"][0]
             assert row["evidence"] == src.read_text()[a:b]
             assert not row["passage_ids"] and "ranges" not in row
+            assert row["scart"]["protocol"] == "scart-five-v1"
 
 
 def test_measurements_preserve_training_and_use_completed_steps():
@@ -141,6 +142,7 @@ def test_best_single_selected_before_averaging_over_settings():
                 "metric": "f1",
                 "questions": 10,
                 "pool": p,
+                "protocol": "scart-five-v1" if p == "single" else "linked_passages",
                 "init": i,
                 "by_budget": dict.fromkeys(compare.BUDGETS, s),
                 "seeds_at_10pct": [s - 1, s, s + 1],

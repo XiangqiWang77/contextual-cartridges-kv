@@ -10,6 +10,9 @@ out=$5
 pair="$out/pair"
 [[ ! -e "$out" ]] || { echo 'Output directory already exists' >&2; exit 2; }
 python -m cckv swap-prepare "$1" --left "$2" --right "$3" --out "$pair"
+if [[ -f "$(dirname "$1")/dataset.json" ]]; then
+  cp "$(dirname "$1")/dataset.json" "$pair/dataset.json"
+fi
 function compare_orders() {
   local method=$1
   shift
@@ -33,7 +36,7 @@ for method in cartridges c-cart; do
     python -m cckv study "$pair/$side.txt" --model "$model" --pool "$pool" \
       --seed "$seed" --trace "$dest/calls.jsonl" --out "$dest/pool.jsonl" > "$dest/counts.json"
     python -m cckv fit "$pair/$side.txt" --model "$model" --init "$init" --seed "$seed" \
-      --study "$dest/pool.jsonl" --rho 0.15 --steps 4096 --pack 2048 \
+      --study "$dest/pool.jsonl" --expect-pool "$pool" --rho 0.15 --steps 4096 --pack 2048 \
       --out "$dest/z.safetensors" > "$dest/train.jsonl"
   done
   compare_orders "$method" --cache "$out/original/$method/z.safetensors" "$out/swapped/$method/z.safetensors"

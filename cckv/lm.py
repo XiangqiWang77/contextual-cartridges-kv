@@ -25,25 +25,39 @@ def load(name, device):
     return lm.eval().requires_grad_(False).to(device), tok
 
 
-def prompt_ids(tokenizer, text):
+def prompt_ids(tokenizer, text, *, system=None):
+    messages = [] if system is None else [{"role": "system", "content": system}]
+    messages.append({"role": "user", "content": text})
     if getattr(tokenizer, "chat_template", None):
         return tokenizer.apply_chat_template(
-            [{"role": "user", "content": text}],
+            messages,
             tokenize=True,
             add_generation_prompt=True,
             enable_thinking=False,
         )
-    return tokenizer.encode(text + "\nAnswer:", add_special_tokens=False)
+    prefix = "" if system is None else system + "\n\n"
+    return tokenizer.encode(prefix + text + "\nAnswer:", add_special_tokens=False)
+
+
+def complete(model, tokenizer, text, limit=512, sample=True):
+    text, _ = generate_turn(model, tokenizer, None, text, limit, sample)
+    return text.strip()
 
 
 @torch.no_grad()
-def complete(model, tokenizer, text, limit=512, sample=True):
-    ids = torch.tensor([prompt_ids(tokenizer, text)], device=model.device)
+def generate_turn(model, tokenizer, system, user, limit, sample):
+    """Keep the assistant's exact continuation for subsequent teacher forcing."""
+    ids = torch.tensor([prompt_ids(tokenizer, user, system=system)], device=model.device)
+    sampling = (
+        {"temperature": 0.6, "top_p": 1.0, "top_k": 0}
+        if system is not None
+        else {"temperature": 0.6, "top_p": 0.95, "top_k": 20}
+    )
     config = GenerationConfig(
         max_new_tokens=limit,
         do_sample=sample,
         use_cache=True,
-        **({"temperature": 0.6, "top_p": 0.95, "top_k": 20} if sample else {}),
+        **(sampling if sample else {}),
         eos_token_id=model.generation_config.eos_token_id,
         pad_token_id=tokenizer.pad_token_id,
     )
@@ -53,7 +67,8 @@ def complete(model, tokenizer, text, limit=512, sample=True):
         generation_config=config,
         use_model_defaults=False,
     )
-    return tokenizer.decode(result[0, ids.shape[1] :], skip_special_tokens=True).strip()
+    tokens = result[0, ids.shape[1] :].tolist()
+    return tokenizer.decode(tokens, skip_special_tokens=True), tokens
 
 
 class Reranker:

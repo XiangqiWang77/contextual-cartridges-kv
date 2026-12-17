@@ -1,23 +1,45 @@
 """Aggregate per-document predictions from scripts/sweep.sh."""
 
 import argparse
+import hashlib
 import json
 import random
 from pathlib import Path
 from statistics import mean, stdev
 
+from . import seeds
 from .evaluate import read_lines, score
 
 BUDGETS = ("0.05", "0.10", "0.15", "0.20")
+
+
+def validate_scart(folder):
+    """Verify that both initializations, at every budget, consumed the same new pool."""
+    base = folder.parent.parent
+    with (folder / "train.jsonl").open(encoding="utf-8") as f:
+        header = json.loads(f.readline())
+    counts = json.loads((base / "counts.json").read_text(encoding="utf-8"))
+    digest = hashlib.sha256((base / "pool.jsonl").read_bytes()).hexdigest()
+    if (
+        header.get("pool_protocol") != seeds.PROTOCOL
+        or counts.get("protocol") != seeds.PROTOCOL
+        or counts.get("revision") != seeds.REVISION
+        or header.get("pool_sha256") != digest
+        or header["init"] != folder.name
+        or header["seed"] != int(base.parent.name)
+        or header["rho"] != float(folder.parent.name)
+    ):
+        raise ValueError("Missing or mismatched five-family SCart run. Regenerate and refit.")
 
 
 def summarize(paths, metric, pool, init, draws=2000, seed=42):
     def load(trial, budget):
         rows = []
         for root in paths:
-            rows.extend(
-                read_lines(root / str(trial) / pool / budget / init / "predictions.jsonl")
-            )
+            folder = root / str(trial) / pool / budget / init
+            if pool == "single":
+                validate_scart(folder)
+            rows.extend(read_lines(folder / "predictions.jsonl"))
         return rows
 
     runs = [load(42, rho) for rho in BUDGETS]
@@ -39,6 +61,7 @@ def summarize(paths, metric, pool, init, draws=2000, seed=42):
         replicates.append(mean(score([run[i] for i in indices], metric) for run in runs))
     return {
         "pool": pool,
+        "protocol": seeds.PROTOCOL if pool == "single" else "linked_passages",
         "init": init,
         "metric": metric,
         "questions": n,

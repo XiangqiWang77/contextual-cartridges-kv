@@ -6,9 +6,17 @@ Train a reusable KV prefix for one document while keeping the language model fro
 
 This implementation covers Algorithm 1, the four initialization and study combinations, the three evidence-based synthesis ablations, and the paired order test in Figure 3. The repository contains an offline CPU demo, a training CLI, evaluation tools and tests. Benchmark data, model weights and precomputed paper results are excluded.
 
+## Cartridges baseline
+
+**First-k + SCart** uses the [original five seed families](docs/cartridges.md). Each independent conversation samples structuring, summarization, question, use case or creative with equal probability. The same frozen model generates a user request and then answers it in a fresh chat. Only the first speaker sees the seed. Distillation replays the answerer's context and exact continuation IDs.
+
+The first SCart call fetches the public prompt definitions at a pinned upstream revision. The loader validates the file hash and reads string literals without executing downloaded code. Run `python -m cckv.seeds` to preload the resource or follow the [offline instructions](docs/cartridges.md). The previous joint JSON pools must be regenerated before comparison.
+
+[Exact sampler](cckv/seeds.py) · [Conversation generation](cckv/study.py) · [Five vs. generic ablation](scripts/scart_ablation.sh) · [Training and reproduction scope](docs/cartridges.md)
+
 ## Random chunks and swap follow rate
 
-**SCart (§2)** draws an integer length uniformly from 512 to 4,096 tokens, then a start uniformly from all valid offsets at that length. The generator and teacher see only the sampled text. Windows can overlap or cross boundaries. The training pack size of 2,048 is independent of this sampling rule.
+**SCart (§2)** draws an integer length uniformly from 512 to 4,096 tokens, then a start uniformly from all valid offsets at that length. The context contains the sampled text and an optional corpus description, with no location labels. Windows can overlap or cross boundaries. The training pack size of 2,048 is independent of this sampling rule.
 
 **Swap follow rate (§3.1, Appendix A.1)** uses four A-minus-B logit gaps per question. For each cache subtract the reversed option order from the original order. Subtract the resulting preference on the swapped cache from that on the original cache. A positive difference scores 1, a tie 0.5, and a negative difference 0. Report 100 times the mean. A shift toward the new neighbor counts even when the top choice stays the same.
 
@@ -28,7 +36,7 @@ cckv swap-rate examples/gaps.jsonl
 python -m pytest -q
 ```
 
-Both demos work offline after installation. They build tiny random transformers, fit a cache, run 12 updates on one repeated item, and check that the loss drops and the exported tensors reload exactly. Their random networks have no learned language ability. The three arithmetic examples score 1, 0.5 and 0, giving a swap follow rate of 50%.
+Both demos work offline after installation. They build tiny random transformers, fit a cache, run 12 updates on one repeated item, and check that the loss drops and the exported tensors reload exactly. Their random networks have no learned language ability. The three arithmetic examples score 1, 0.5 and 0, giving a swap follow rate of 50%. Preload the pinned prompt resource to include the upstream digest check in the test suite.
 
 ## Train and query a real model
 
@@ -84,8 +92,8 @@ Study synthesis and initialization are independent. Saving the pool first allows
 
 | Method | `cckv study` | `cckv fit` |
 | --- | --- | --- |
-| Cartridges | `--pool scart` | `--init first` |
-| AM-Init only | `--pool scart` | `--init am` |
+| Cartridges | `--pool scart --scart-seeds five` | `--init first --expect-pool scart` |
+| AM-Init only | `--pool scart --scart-seeds five` | `--init am --expect-pool scart` |
 | Evidence-based study only | `--pool seb` | `--init first` |
 | Contextual Cartridges | `--pool seb` | `--init am` |
 

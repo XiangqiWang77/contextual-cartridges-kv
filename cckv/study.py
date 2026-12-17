@@ -8,6 +8,8 @@ import unicodedata
 from collections import Counter
 from dataclasses import dataclass, field
 
+from . import seeds
+
 LEVELS = ("Remember", "Understand", "Apply", "Analyze", "Evaluate", "Create")
 TYPES = ("Factual", "Conceptual", "Procedural", "Metacognitive")
 
@@ -106,6 +108,7 @@ class Study:
     kind: str = ""
     citations: list = field(default_factory=list)
     passage_ids: list = field(default_factory=list)
+    scart: dict = field(default_factory=dict)
 
 
 class Evidence(dict):
@@ -116,8 +119,8 @@ class Evidence(dict):
         self.ranges = ranges
 
 
-def synthesize(groups, generate, *, plan=True, verify=True, single=False, trace=None):
-    """Algorithm 1, one candidate per anchor. Discard invalid model output explicitly."""
+def synthesize(groups, generate, *, plan=True, verify=True, trace=None):
+    """SEB only. Cartridges conversations use synthesize_scart below."""
     seen, pool, counts = set(), [], Counter()
     for group in groups:
         counts["attempted"] += 1
@@ -125,7 +128,7 @@ def synthesize(groups, generate, *, plan=True, verify=True, single=False, trace=
             trace.append({"ranges": group.ranges, "item": None})
         source = "\n\n".join(f"[{i}] {s}" for i, s in group.items())
         level = kind = ""
-        if plan and not single:
+        if plan:
             raw = generate(PLANNER + "\n\n" + source)
             try:
                 decision = parse(raw)
@@ -141,22 +144,13 @@ def synthesize(groups, generate, *, plan=True, verify=True, single=False, trace=
             ):
                 counts["unsupported_plan"] += 1
                 continue
-        if single:
-            prompt = (
-                "Write one self-contained practice question and answer based on this text. "
-                'Return only JSON with string keys "question" and "answer".\n\n'
-                + next(iter(group.values()))
-            )
-        else:
-            gate = (
-                " Combine evidence from at least two passages and cite both."
-                if level in LEVELS[3:]
-                else ""
-            )
-            prompt = GENERATOR.format(
-                task=f"{level} {kind}".strip() or "self-contained", gate=gate
-            )
-            prompt += "\n\n" + source
+        gate = (
+            " Combine evidence from at least two passages and cite both."
+            if level in LEVELS[3:]
+            else ""
+        )
+        prompt = GENERATOR.format(task=f"{level} {kind}".strip() or "self-contained", gate=gate)
+        prompt += "\n\n" + source
         raw = generate(prompt)
         try:
             obj = parse(raw)
@@ -167,7 +161,7 @@ def synthesize(groups, generate, *, plan=True, verify=True, single=False, trace=
         if not nonempty(x) or not nonempty(y):
             counts["missing_qa"] += 1
             continue
-        if verify and not single:
+        if verify:
             if not grounded(obj, group, level):
                 counts["unsupported_citation"] += 1
                 continue
@@ -184,12 +178,111 @@ def synthesize(groups, generate, *, plan=True, verify=True, single=False, trace=
                 "\n\n".join(group.values()),
                 level,
                 kind,
-                [] if single else obj.get("citations", []),
-                [] if single else list(group),
+                obj.get("citations", []),
+                list(group),
             )
         )
         counts["accepted"] += 1
     return pool, dict(counts)
+
+
+DESCRIPTIONS = {
+    "plain": "",
+    "longhealth": (
+        "Below is a section of a patient's medical record. It is part of a "
+        "larger corpus of medical records for {patients} different patients."
+    ),
+    "mtob": "The following is an excerpt from a grammar book about the Kalamang language.",
+    "qasper": "The following is an excerpt from a research paper.",
+}
+
+
+def scart_context(chunk, dataset, patients=10):
+    """Appendix C.2. No absolute position, seed prompt or evaluation question."""
+    if dataset == "longhealth" and patients < 1:
+        raise ValueError("Patient count must be positive")
+    label = DESCRIPTIONS[dataset].format(patients=patients)
+    info = label + "\n\n" + chunk if label else chunk
+    return (
+        "\nYou are in a conversation about the following user information.\n\n<info>\n"
+        + info
+        + "\n</info>"
+    )
+
+
+def synthesize_scart(
+    groups, turn, *, seed, mode="five", dataset="plain", patients=10, trace=None
+):
+    """Cartridges Algorithm 1 (k=1). Only A sees the seed. B can answer in any format."""
+    rng = random.Random(f"scart-prompts:{seed}")
+    bank = seeds.prompt_bank()
+    protocol = seeds.PROTOCOL if mode == "five" else seeds.GENERIC
+    families = seeds.FAMILIES if mode == "five" else ("generic",)
+    attempted = dict.fromkeys(families, 0)
+    accepted = dict.fromkeys(families, 0)
+    pool, counts = [], Counter()
+    for group in groups:
+        (chunk,) = group.values()
+        system = scart_context(chunk, dataset, patients)
+        family, variant, prompt = seeds.draw(rng, bank, mode)
+        meta = {
+            "protocol": protocol,
+            "revision": seeds.REVISION,
+            "family": family,
+            "variant": variant,
+            "dataset": dataset,
+            "patients": patients,
+        }
+        attempted[family] += 1
+        counts["attempted"] += 1
+        if trace is not None:
+            trace.append({**meta, "ranges": group.ranges, "item": None})
+        # The frozen LM changes role. Start a fresh chat for each participant.
+        query, _ = turn(system, prompt, 512, True)
+        if not nonempty(query):
+            counts["empty_user"] += 1
+            continue
+        answer, ids = turn(system, query, 1024, False)
+        if not nonempty(answer) or not ids:
+            counts["empty_assistant"] += 1
+            continue
+        if trace is not None:
+            trace[-1]["item"] = len(pool)
+        pool.append(Study(query, answer, chunk, scart={**meta, "answer_ids": ids}))
+        accepted[family] += 1
+        counts["accepted"] += 1
+    return pool, {
+        **counts,
+        "protocol": protocol,
+        "revision": seeds.REVISION,
+        "dataset": dataset,
+        "by_family": {"attempted": attempted, "accepted": accepted},
+    }
+
+
+def check_pool(pool, expected=None):
+    """Old single-JSON pools carry no seed metadata and cannot pass as five-family SCart."""
+    if not pool and expected is None:
+        return "initialization"
+    protocols = set()
+    for item in pool:
+        info = item.scart
+        if info:
+            expected_protocol = seeds.GENERIC if info["family"] == "generic" else seeds.PROTOCOL
+            if (
+                info["family"] not in (*seeds.FAMILIES, "generic")
+                or info["protocol"] != expected_protocol
+                or info["revision"] != seeds.REVISION
+                or not info["answer_ids"]
+            ):
+                raise ValueError("Invalid or outdated Cartridges conversation")
+            protocols.add(expected_protocol)
+        else:
+            protocols.add("linked_passages" if item.passage_ids else "unversioned")
+    wanted = {"scart": seeds.PROTOCOL, "generic": seeds.GENERIC, "seb": "linked_passages"}
+    if len(protocols) != 1 or (expected and protocols != {wanted[expected]}):
+        raise ValueError("Study pool mismatch. Regenerate this pool before training.")
+    return protocols.pop()
 
 
 def random_windows(n, seed, draws, low=512, high=4096):

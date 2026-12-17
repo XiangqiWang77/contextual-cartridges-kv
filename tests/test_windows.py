@@ -1,11 +1,10 @@
-import json
 import random
 from collections import Counter
 
 import pytest
 
 from cckv.demo import ByteTokenizer
-from cckv.study import isolated, random_windows, synthesize
+from cckv.study import isolated, random_windows, synthesize_scart
 
 
 def test_two_uniform_draws_in_order_and_cross_boundaries():
@@ -38,22 +37,24 @@ def test_short_documents_bounds_and_seed():
             list(random_windows(*args))
 
 
-def test_no_position_label_in_generator_or_teacher():
+def test_no_position_label_in_generator_or_teacher(fake_bank):
     doc, trace, prompts = "aabbccddeeff", [], []
     groups = isolated(ByteTokenizer(), doc, 42, 3, low=3, high=6)
 
-    def generate(prompt):
-        prompts.append(prompt)
-        if len(prompts) == 2:
-            return "invalid"
-        return json.dumps({"question": "Name?", "answer": "yes"})
+    def turn(system, user, limit, sample):
+        if sample:
+            prompts.append(system)
+            if len(prompts) == 2:
+                return "", []
+            return "Name?", [78]
+        return "yes", [121, 101, 115]
 
-    pool, counts = synthesize(groups, generate, single=True, trace=trace)
+    pool, counts = synthesize_scart(groups, turn, seed=42, trace=trace)
     assert counts["accepted"] == 2  # SCart preserves repeated questions.
     assert [s["item"] for s in trace] == [0, None, 1]
     for i, entry in enumerate(trace):
         ((start, end),) = entry["ranges"]
-        assert prompts[i].split("\n\n")[-1] == doc[start:end]
+        assert prompts[i].split("<info>\n")[1].split("\n</info>")[0] == doc[start:end]
         if entry["item"] is not None:
             item = pool[entry["item"]]
             assert item.evidence == doc[start:end] and not item.passage_ids

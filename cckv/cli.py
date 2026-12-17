@@ -35,6 +35,17 @@ def build_parser():
     syn.add_argument("document", type=Path)
     syn.add_argument("--out", type=Path, required=True)
     syn.add_argument("--pool", choices=("seb", "single", "scart"), default="seb")
+    syn.add_argument(
+        "--scart-seeds",
+        choices=["five", "generic"],
+        help="five original families (default) or Appendix A.2 generic ablation",
+    )
+    syn.add_argument(
+        "--dataset",
+        choices=tuple(study.DESCRIPTIONS),
+        help="Appendix C.2 context description for SCart",
+    )
+    syn.add_argument("--patients", type=int, default=10, help="LongHealth corpus patient count")
     syn.add_argument("--reranker", default=lm.RERANKER)
     syn.add_argument("--neighbors", type=int, choices=(0, 3, 4), default=3)
     syn.add_argument("--passage-size", type=int, default=512)
@@ -49,9 +60,25 @@ def build_parser():
     fit = commands.add_parser("fit", parents=[common], help="initialize, distill and export KV")
     fit.add_argument("document", type=Path)
     fit.add_argument("--study", type=Path)
+    fit.add_argument(
+        "--expect-pool",
+        choices=["scart", "generic", "seb"],
+        help="reject legacy or mismatched synthesis protocols",
+    )
     fit.add_argument("--out", type=Path, required=True)
     fit.add_argument("--init", choices=["am", "first"], default="am")
-    fit.add_argument("--rho", type=float, default=0.1)
+    budget = fit.add_mutually_exclusive_group()
+    budget.add_argument("--rho", type=float, default=None)
+    budget.add_argument("--slots", type=int, help="fixed First-k prefix size, e.g. 1024")
+    fit.add_argument(
+        "--no-reuse", action="store_true", help="require a single pass through study data"
+    )
+    fit.add_argument("--packs-per-step", type=int, default=1)
+    fit.add_argument(
+        "--truncate-answer",
+        action="store_true",
+        help="allow overlong assistant tails to be truncated",
+    )
     fit.add_argument("--chunk-size", type=int, default=4096)
     fit.add_argument("--steps", type=int, default=4096, help="0 exports the initial cache")
     fit.add_argument("--pack", type=int, default=2048)
@@ -94,6 +121,8 @@ def synthesize(args, model, tok):
         raise ValueError("Saving rankings requires linked SEB passages")
     started = time.perf_counter()
     if single:
+        if args.no_bloom or args.no_filter:
+            raise ValueError("Bloom and Dedup ablations apply only to SEB")
         groups = study.isolated(
             tok,
             doc,
@@ -103,6 +132,8 @@ def synthesize(args, model, tok):
             high=args.window_max,
         )
     else:
+        if args.scart_seeds or args.dataset:
+            raise ValueError("Seed and context profiles require --pool scart")
         if args.draws is not None or (args.window_min, args.window_max) != (512, 4096):
             raise ValueError("Random window settings require --pool scart or single")
         rank = None
@@ -116,16 +147,32 @@ def synthesize(args, model, tok):
         )
     # Keep generation reproducible even when loading the ranker consumes randomness.
     torch.manual_seed(args.seed)
-    pool, counts = study.synthesize(
-        groups,
-        lambda prompt: lm.complete(model, tok, prompt),
-        plan=not args.no_bloom,
-        verify=not args.no_filter,
-        single=single,
-        trace=trace,
-    )
+    if single:
+        profile = args.document.parent / "dataset.json"
+        dataset = args.dataset or (
+            json.loads(profile.read_text(encoding="utf-8"))["dataset"]
+            if profile.exists()
+            else "plain"
+        )
+        pool, counts = study.synthesize_scart(
+            groups,
+            lambda *turn: lm.generate_turn(model, tok, *turn),
+            seed=args.seed,
+            mode=args.scart_seeds or "five",
+            dataset=dataset,
+            patients=args.patients,
+            trace=trace,
+        )
+    else:
+        pool, counts = study.synthesize(
+            groups,
+            lambda prompt: lm.complete(model, tok, prompt),
+            plan=not args.no_bloom,
+            verify=not args.no_filter,
+            trace=trace,
+        )
+        counts["protocol"] = "linked_passages"
     counts["synthesis_seconds"] = time.perf_counter() - started
-    counts["protocol"] = "random_window" if single else "linked_passages"
     counts["seed"] = args.seed
     if single:
         counts["length_bounds"] = [args.window_min, args.window_max]
@@ -138,7 +185,9 @@ def synthesize(args, model, tok):
         raise SystemExit(
             "No usable study items. Check the generator output or try another seed."
         )
-    write_lines(args.out, map(asdict, pool))
+    write_lines(
+        args.out, ({k: v for k, v in asdict(p).items() if k != "scart" or v} for p in pool)
+    )
 
 
 def fit(args, model, tok):
@@ -147,11 +196,18 @@ def fit(args, model, tok):
     if args.steps < 0 or (args.steps and args.study is None):
         raise SystemExit("Provide --study with training, or set --steps 0")
     pool = [study.Study(**r) for r in read_lines(args.study)] if args.steps else []
+    protocol = study.check_pool(pool, args.expect_pool)
+    if args.rho is None and args.slots is None:
+        args.rho = 0.1
     doc = args.document.read_text(encoding="utf-8")
     inputs = [
         doc,
         [asdict(p) for p in pool],
         args.rho,
+        args.slots,
+        args.no_reuse,
+        args.packs_per_step,
+        args.truncate_answer,
         args.seed,
         args.pack,
         args.steps,
@@ -165,7 +221,15 @@ def fit(args, model, tok):
         torch.cuda.reset_peak_memory_stats(model.device)
         torch.cuda.synchronize(model.device)
     start = time.perf_counter()
-    cache = initialize(model, tok, doc, args.rho, args.chunk_size, args.init)
+    cache = initialize(
+        model,
+        tok,
+        doc,
+        args.rho if args.rho is not None else 0.1,
+        args.chunk_size,
+        args.init,
+        slots=args.slots,
+    )
     if model.device.type == "cuda":
         torch.cuda.synchronize(model.device)
     init_seconds = time.perf_counter() - start
@@ -176,7 +240,15 @@ def fit(args, model, tok):
                 "next_position": cache.next_position,
                 "items": len(pool),
                 "init": args.init,
+                "pool_protocol": protocol,
+                "pool_sha256": hashlib.sha256(args.study.read_bytes()).hexdigest()
+                if pool
+                else None,
                 "rho": args.rho,
+                "reuse": not args.no_reuse,
+                "pack": args.pack,
+                "packs_per_step": args.packs_per_step,
+                "truncate_answer": args.truncate_answer,
                 "seed": args.seed,
                 "stream": stream_id,
                 "init_seconds": init_seconds,
@@ -195,6 +267,9 @@ def fit(args, model, tok):
             lr=args.lr,
             seed=args.seed,
             measure_every=args.measure_every,
+            packs_per_step=args.packs_per_step,
+            reuse=not args.no_reuse,
+            truncate_answer=args.truncate_answer,
             log=lambda record: print(json.dumps(record), flush=True),
         )
         if model.device.type == "cuda":

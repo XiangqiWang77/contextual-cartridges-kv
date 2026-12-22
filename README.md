@@ -106,4 +106,4 @@ cckv ask --model "$MODEL" --cache runs/first.safetensors runs/second.safetensors
   --question 'Which conclusion is supported by both documents?'
 ```
 
-See [Evaluation and data preparation](docs/evaluation.md) for LongHealth, QASPER, MTOB, the 24-run sweep and question-level bootstrap. See [Implementation notes](docs/method.md) for numerical conventions, resource costs and limits. This is a reference implementation. It does not claim to reproduce the reported scores or include every external baseline.
+See [Evaluation and data preparation](docs/evaluation.md) for LongHealth, QASPER, MTOB, the 24-run sweep and question-level bootstrap. See [Implementation notes](docs/method.md) for numerical conventions, resource costs and limits.

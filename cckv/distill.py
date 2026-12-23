@@ -2,11 +2,14 @@
 
 import random
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import torch
+from transformers import DynamicCache
 
-from .lm import prompt_ids
+from .lm import evidence_inputs, prompt_ids
+from .resources import visible_slots
 from .study import scart_context
 
 
@@ -32,8 +35,7 @@ def teacher_target(model, tokenizer, item, top_k=20):
         if tokenizer.decode(answer, skip_special_tokens=True) != item.answer:
             raise ValueError("SCart token mismatch. Reuse the generator's tokenizer and pool.")
     else:
-        teacher = prompt_ids(tokenizer, item.evidence + "\n\n" + item.question)
-        answer = tokenizer.encode(item.answer, add_special_tokens=False)
+        teacher, answer = evidence_inputs(tokenizer, item)
     if not prompt or not answer or not teacher:
         raise ValueError("Empty prompt or answer")
     ids = torch.tensor([teacher + answer[:-1]], device=model.device)
@@ -64,7 +66,44 @@ def batches(pool, capacity, seed, *, reuse=True):
             return
 
 
-def masks(lengths, slots, window, device, dtype):
+class HostPrefix(DynamicCache):
+    """Stateless training cache. Each packed call starts at the same physical prefix."""
+
+    def __init__(self, model, cartridge):
+        super().__init__()
+        cartridge.validate(model)
+        self.slots = cartridge.slots
+        self.next_position = cartridge.next_position
+        self.pairs = []
+        for i, width in enumerate(visible_slots(model.config, self.slots)):
+            # The other columns are always masked. Adam without weight decay leaves
+            # them unchanged. These leaf views update the original FP32 storage.
+            self.pairs.append(
+                tuple(
+                    torch.nn.Parameter(p.detach()[:, :, -width:, :])
+                    for p in (cartridge.keys[i], cartridge.values[i])
+                )
+            )
+
+    def parameters(self):
+        return (p for pair in self.pairs for p in pair)
+
+    def get_seq_length(self, layer_idx=0):
+        return self.slots
+
+    def get_mask_sizes(self, cache_position, layer_idx):
+        return self.pairs[layer_idx][0].shape[2] + len(cache_position), 0
+
+    def update(self, key_states, value_states, layer_idx, cache_kwargs=None):
+        # Never mutate the prefix or keep the staged layer on the accelerator.
+        k, v = self.pairs[layer_idx]
+        return (
+            torch.cat((k.to(key_states), key_states), dim=2),
+            torch.cat((v.to(value_states), value_states), dim=2),
+        )
+
+
+def masks(lengths, slots, window, device, dtype, *, trim_sliding=False):
     """Shared prefix, block-causal QA, independent positions, native sliding visibility."""
     local = torch.cat([torch.arange(n, device=device) for n in lengths])
     col = torch.arange(len(local), device=device)
@@ -80,7 +119,8 @@ def masks(lengths, slots, window, device, dtype):
     result = {"full_attention": additive(prefix, within)}
     if window:
         # Each QA starts immediately after the prefix in its own logical sequence.
-        recent = local[:, None] + slots - torch.arange(slots, device=device) < window
+        width = min(slots, window - 1) if trim_sliding else slots
+        recent = local[:, None] + width - torch.arange(width, device=device) < window
         result["sliding_attention"] = additive(
             recent, within & (local[:, None] - local[None, :] < window)
         )
@@ -98,6 +138,7 @@ def student_logits(model, cartridge, packed):
         getattr(model.config, "sliding_window", None),
         model.device,
         model.dtype,
+        trim_sliding=isinstance(cartridge, HostPrefix),
     )
     return model(
         input_ids=torch.tensor([tokens], device=model.device),
@@ -105,7 +146,9 @@ def student_logits(model, cartridge, packed):
         attention_mask=attention["full_attention"]
         if model.config.model_type == "llama"
         else attention,
-        past_key_values=cartridge.as_cache(model),
+        past_key_values=cartridge
+        if isinstance(cartridge, HostPrefix)
+        else cartridge.as_cache(model),
         use_cache=True,
         logits_to_keep=torch.tensor(positions, device=model.device),
     ).logits[0]
@@ -145,6 +188,7 @@ def train(
     packs_per_step=1,
     reuse=True,
     truncate_answer=False,
+    cpu_offload=False,
 ):
     """Update only Z. The caller can save or query the same cartridge afterwards."""
     if steps < 1 or lr <= 0 or packs_per_step < 1:
@@ -167,7 +211,9 @@ def train(
                 "Generate more conversations or lower the step count."
             )
     stream = batches(targets, pack, seed, reuse=reuse)
-    cartridge.to(model.device, torch.float32)
+    cartridge.to("cpu" if cpu_offload else model.device, torch.float32)
+    if cpu_offload:
+        cartridge = HostPrefix(model, cartridge)
     optimizer = torch.optim.Adam(cartridge.parameters(), lr=lr, foreach=False)
     history = []
     if measure_every:
@@ -188,7 +234,10 @@ def train(
         total = 0.0
         for _ in range(packs_per_step):
             packed = next(stream)
-            cost = loss(model, cartridge, packed) / packs_per_step
+            # Moving Adam alone would leave every layer's K/V saved for backward.
+            storage = torch.autograd.graph.save_on_cpu() if cpu_offload else nullcontext()
+            with storage:
+                cost = loss(model, cartridge, packed) / packs_per_step
             if not torch.isfinite(cost):
                 raise FloatingPointError(f"Non-finite loss at step {step}")
             cost.backward()

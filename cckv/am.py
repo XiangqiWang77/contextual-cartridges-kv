@@ -7,7 +7,7 @@ import torch
 from transformers import DynamicCache
 from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb
 
-from .cache import Cartridge
+from .cache import Cartridge, HostCache
 
 
 def chunk_ranges(tokenizer, ids, limit=4096):
@@ -96,46 +96,71 @@ def prefill_chunk(model, tokens, start, keep):
     return pairs
 
 
+def layout(tokenizer, ids, rho, chunk_size, method, slots=None):
+    """Plan exact rounded block budgets before allocating or prefilling a cache."""
+    if not ids or not 0 < rho <= 1 or not 1 <= chunk_size <= 4096:
+        raise ValueError("Need nonempty input, 0 < rho <= 1 and chunk size in [1, 4096]")
+    if method == "first":
+        length = math.ceil(rho * len(ids)) if slots is None else slots
+        if not 1 <= length <= len(ids):
+            raise ValueError("First-k needs at least k source tokens")
+        return [(0, length, length)]
+    if method != "am" or slots is not None:
+        raise ValueError("Expected AM or First-k. Fixed slot counts require First-k")
+    return [
+        (i, j, math.ceil(rho * (j - i))) for i, j in chunk_ranges(tokenizer, ids, chunk_size)
+    ]
+
+
 @torch.no_grad()
 def initialize(
-    model, tokenizer, document, rho=0.1, chunk_size=4096, method="am", *, slots=None
+    model,
+    tokenizer,
+    document,
+    rho=0.1,
+    chunk_size=4096,
+    method="am",
+    *,
+    slots=None,
+    cpu_offload=False,
 ):
-    if not 0 < rho <= 1:
-        raise ValueError("rho must be in (0, 1]")
-    if slots is not None and method != "first":
-        raise ValueError("Fixed slot counts are for First-k only")
     if model.config.model_type not in {"qwen3", "olmo3"} and not (
         method == "first" and model.config.model_type == "llama"
     ):
         raise ValueError("AM projection supports Qwen3 and OLMo3")
     model.eval().requires_grad_(False)
     ids = tokenizer.encode(document, add_special_tokens=False)
-    if not ids:
-        raise ValueError("Empty document")
+    blocks = layout(tokenizer, ids, rho, chunk_size, method, slots)
     if method == "first":
-        length = math.ceil(rho * len(ids)) if slots is None else slots
-        if not 1 <= length <= len(ids):
-            raise ValueError("First-k needs at least k source tokens")
-        cache = DynamicCache()
-        model.model(
-            input_ids=torch.tensor([ids[:length]], device=model.device),
-            past_key_values=cache,
-            use_cache=True,
-        )
+        length = blocks[0][2]
+        cache = HostCache() if cpu_offload else DynamicCache()
+        # Preserve inter-block attention. Bound the query axis even for long First-k.
+        for start in range(0, length, chunk_size):
+            stop = min(start + chunk_size, length)
+            model.model(
+                input_ids=torch.tensor([ids[start:stop]], device=model.device),
+                position_ids=torch.arange(start, stop, device=model.device)[None],
+                past_key_values=cache,
+                use_cache=True,
+            )
         return Cartridge(
-            [(s.keys.float().cpu(), s.values.float().cpu()) for s in cache.layers],
+            [(s.keys.cpu().float(), s.values.cpu().float()) for s in cache.layers],
             length,
             model.config.model_type,
         )
-    if method != "am":
-        raise ValueError("Unknown initialization")
-    chunks = [
-        prefill_chunk(model, ids[i:j], i, math.ceil(rho * (j - i)))
-        for i, j in chunk_ranges(tokenizer, ids, chunk_size)
-    ]
-    pairs = [
-        (torch.cat(ks, dim=2), torch.cat(vs, dim=2))
-        for layer in zip(*chunks)
-        for ks, vs in [zip(*layer)]
-    ]
+    # Write directly into the final host buffers. Avoid a second full-sized cat.
+    total = sum(k for _, _, k in blocks)
+    pairs = []
+    offset = 0
+    for i, j, keep in blocks:
+        chunk = prefill_chunk(model, ids[i:j], i, keep)
+        if not pairs:
+            pairs = [
+                tuple(t.new_empty((1, t.shape[1], total, t.shape[-1])) for t in pair)
+                for pair in chunk
+            ]
+        for dest, src in zip(pairs, chunk, strict=True):
+            for buf, values in zip(dest, src, strict=True):
+                buf[:, :, offset : offset + keep, :].copy_(values)
+        offset += keep
     return Cartridge(pairs, len(ids), model.config.model_type)

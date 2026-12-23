@@ -88,6 +88,27 @@ def split_report(rows, calls, rho, metric=None):
     }
 
 
+def paired_splits(ranked, control, metric):
+    """Split both predictions by the same gold annotations, never by generated citations."""
+    if not ranked or len(ranked) != len(control):
+        raise ValueError("Need equally sized prediction files")
+    parts = defaultdict(list)
+    for a, b in zip(ranked, control, strict=True):
+        for field in ("question", "references", "options", "gold_passages", "n_tokens"):
+            if a.get(field) != b.get(field):
+                raise ValueError("Question alignment or gold passages differ")
+        ids = set(a.get("gold_passages", []))
+        if not ids or any(not isinstance(i, int) or i < 0 for i in ids):
+            raise ValueError("Map gold passages before evaluating both arms")
+        parts["single" if len(ids) == 1 else "multiple"].append((a, b))
+    result = {}
+    for name, pairs in parts.items():
+        left, right = zip(*pairs)
+        x, y = score(left, metric), score(right, metric)
+        result[name] = {"n": len(pairs), "ranked": x, "random": y, "delta": x - y}
+    return {"metric": metric, "splits": result}
+
+
 def tfidf_top_five(query, candidates):
     """Rank by question text only. Use smoothed IDF fit to this draw, with stable ties."""
 
@@ -261,6 +282,8 @@ def bloom_profile(counts, reference=None):
 
 def run(args):
     rows = read_lines(args.rows)
+    if args.task == "paired-splits":
+        return paired_splits(rows, read_lines(args.control), args.metric)
     if args.task == "links":
         return retrieval(rows, read_lines(args.rankings))
     if args.task == "splits":
@@ -334,6 +357,10 @@ def main():
             p.add_argument("--draws", type=int, default=5)
         if name == "links":
             p.add_argument("--rankings", type=Path, required=True)
+    paired = sub.add_parser("paired-splits", help="compare predictions by gold passage count")
+    paired.add_argument("rows", type=Path, help="ranked predictions")
+    paired.add_argument("--control", type=Path, required=True, help="random predictions")
+    paired.add_argument("--metric", choices=["accuracy", "f1", "chrf"], required=True)
     print(json.dumps(run(parser.parse_args()), allow_nan=False))
 
 

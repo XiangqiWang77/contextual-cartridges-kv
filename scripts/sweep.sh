@@ -24,6 +24,12 @@ if [[ -n ${SEB_NEIGHBORS:-} && ! $SEB_NEIGHBORS =~ ^[34]$ ]]; then
   echo 'SEB_NEIGHBORS must be 3 or 4 for the paper sweep.' >&2
   exit 2
 fi
+memory=(--positions "${POSITIONS:-strict}")
+case "${CPU_OFFLOAD:-0}" in
+  1) memory+=(--cpu-offload) ;;
+  0) ;;
+  *) echo 'CPU_OFFLOAD must be 0 or 1' >&2; exit 2 ;;
+esac
 python -m cckv.seeds
 mkdir -p "$out"
 for seed in 42 43 44; do
@@ -46,10 +52,10 @@ for seed in 42 43 44; do
       for init in am first; do
         run="$root/$rho/$init"
         mkdir -p "$run"
-        python -m cckv fit --expect-pool "$expected" "$doc/document.txt" --model "$model" --study "$root/pool.jsonl" \
+        python -m cckv fit "${memory[@]}" --expect-pool "$expected" "$doc/document.txt" --model "$model" --study "$root/pool.jsonl" \
           --init "$init" --rho "$rho" --steps 4096 --pack 2048 --seed "$seed" --measure-every "${MEASURE_EVERY:-0}" --out "$run/z.safetensors" \
           > "$run/train.jsonl"
-        python -m cckv eval --model "$model" --cache "$run/z.safetensors" --metric "$metric" \
+        python -m cckv eval "${memory[@]}" --model "$model" --cache "$run/z.safetensors" --metric "$metric" \
           --questions "$doc/questions.jsonl" --out "$run/predictions.jsonl" > "$run/score.json"
       done
     done

@@ -112,7 +112,42 @@ Study synthesis and initialization are independent. Saving the pool first allows
 | Evidence-based study only | `--pool seb` | `--init first` |
 | Contextual Cartridges | `--pool seb` | `--init am` |
 
-To ablate one step of evidence-based synthesis, add **one** of `--neighbors 0`, `--no-bloom` or `--no-filter` to `cckv study`. To export the initial cache, use `cckv fit` with `--steps 0` and omit `--study`. To classify generated questions independently of the planner, run `cckv audit runs/eb.jsonl --model "$MODEL"`.
+For the original single-passage ablation use `cckv study --neighbors 0`. This shortens the evidence and excludes plans requiring multiple passages. Use `--no-bloom` or `--no-filter` separately for the other ablations. Use `cckv fit --steps 0` without `--study` to export initialization alone.
+
+### Paired evidence selection
+
+Use a new output directory. The following commands build two matched pools and compare them on the same [annotated questions](docs/diagnostics.md#diagnostic-splits-appendix-c-figure-9). Prepare `runs/mapped.jsonl` for this document using the same tokenizer. Only evaluation and scoring read it or its predictions.
+
+```bash
+MODEL=Qwen/Qwen3-4B-Instruct-2507
+DOC=data/qa/paper_01/document.txt
+OUT=runs/link-control
+cckv link-control "$DOC" --dataset qasper --model "$MODEL" --seed 42 --out "$OUT"
+for arm in ranked random; do
+  cckv fit "$DOC" --model "$MODEL" --seed 42 --rho 0.10 --init am \
+    --study "$OUT/$arm.jsonl" --expect-pool "paired-$arm" --out "$OUT/$arm.safetensors"
+  cckv eval --cache "$OUT/$arm.safetensors" --model "$MODEL" --metric f1 \
+    --questions runs/mapped.jsonl --out "$OUT/$arm.pred.jsonl"
+done
+python -m cckv.diagnostics paired-splits "$OUT/ranked.pred.jsonl" \
+  --control "$OUT/random.pred.jsonl" --metric f1
+```
+
+This additional control uses the same anchor, passage count, source length, tokenized evidence length, generation seed and assigned Bloom level and knowledge type in each pair. The random draw preserves a short final passage when needed. Both arms use the same shuffled schedule of 24 cells in place of adaptive planning. Only jointly valid pairs survive verification and deduplication. `pairs.jsonl` records rejected attempts and teacher lengths. Add `--match-teacher` to also require equal input lengths including the question and answer prefix. This can leave very few pairs. Check realized question types independently with `cckv audit` on each pool.
+
+### Long documents and CPU offload
+
+```bash
+MODEL=allenai/Olmo-3-7B-Instruct
+DOC=data/mtob/book/document.txt
+cckv plan --model "$MODEL" --tokens 490000 --rho 0.20
+cckv plan --model "$MODEL" --document "$DOC" --rho 0.20 --cpu-offload
+CPU_OFFLOAD=1 POSITIONS=extrapolate bash scripts/sweep.sh data/mtob/book "$MODEL" chrf runs/mtob
+```
+
+The first two commands read the model configuration without loading weights. `--tokens` gives a lower bound for AM slots. `--document` also loads the tokenizer and uses actual chunk boundaries. The last command launches the full sweep. For individual `fit`, `ask --cache` and `eval --cache` commands, pass `--cpu-offload` and explicitly opt into `--positions extrapolate` if the position budget exceeds the configured limit. See [memory and position handling](docs/method.md#storage-and-scale) before running.
+
+### Composition
 
 For a joint query pass multiple files after `--cache`. Each must come from the same frozen checkpoint.
 

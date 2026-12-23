@@ -11,8 +11,8 @@ from pathlib import Path
 
 import torch
 
-from . import lm, study, swap
-from .am import initialize
+from . import link_control, lm, resources, study, swap
+from .am import initialize, layout
 from .cache import Cartridge, compose
 from .demo import demo
 from .distill import train
@@ -31,6 +31,8 @@ def build_parser():
     common.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     common.add_argument("--seed", type=int, default=42)
     swap.add_commands(commands, common)
+    link_control.add_command(commands, common)
+    resources.add_command(commands)
     syn = commands.add_parser("study", parents=[common], help="synthesize a reusable QA pool")
     syn.add_argument("document", type=Path)
     syn.add_argument("--out", type=Path, required=True)
@@ -68,11 +70,12 @@ def build_parser():
     syn.add_argument("--no-bloom", action="store_true")
     syn.add_argument("--no-filter", action="store_true")
     fit = commands.add_parser("fit", parents=[common], help="initialize, distill and export KV")
+    resources.position_args(fit)
     fit.add_argument("document", type=Path)
     fit.add_argument("--study", type=Path)
     fit.add_argument(
         "--expect-pool",
-        choices=["scart", "generic", "seb"],
+        choices=["scart", "generic", "seb", "paired-ranked", "paired-random"],
         help="reject legacy or mismatched synthesis protocols",
     )
     fit.add_argument("--out", type=Path, required=True)
@@ -103,6 +106,7 @@ def build_parser():
     audit.add_argument("--reference", type=Path, help="test audit JSON for Bloom TV distance")
     for cmd in ["ask", "eval"]:
         p = commands.add_parser(cmd, parents=[common])
+        resources.position_args(p)
         source = p.add_mutually_exclusive_group(required=True)
         source.add_argument("--cache", type=Path, nargs="+")
         source.add_argument("--whole", type=Path, help="Whole KV from a document")
@@ -227,7 +231,11 @@ def synthesize(args, model, tok):
             "No usable study items. Check the generator output or try another seed."
         )
     write_lines(
-        args.out, ({k: v for k, v in asdict(p).items() if k != "scart" or v} for p in pool)
+        args.out,
+        (
+            {k: v for k, v in asdict(p).items() if k not in {"scart", "control"} or v}
+            for p in pool
+        ),
     )
     counts["pool_sha256"] = hashlib.sha256(args.out.read_bytes()).hexdigest()
     print(json.dumps(counts))
@@ -243,8 +251,25 @@ def fit(args, model, tok):
     if args.rho is None and args.slots is None:
         args.rho = 0.1
     doc = args.document.read_text(encoding="utf-8")
+    if args.pack < 1:
+        raise ValueError("Pack size must be positive")
+    ids = tok.encode(doc, add_special_tokens=False)
+    rho = args.rho if args.rho is not None else 0.1
+    blocks = layout(tok, ids, rho, args.chunk_size, args.init, args.slots)
+    slots = sum(k for _, _, k in blocks)
+    next_position = len(ids) if args.init == "am" else slots
+    positions = resources.position_info(
+        model.config, next_position, args.pack if args.steps else 0, args.positions
+    )
+    resources.check_positions(positions)
+    state = resources.state_bytes(model.config, slots, args.cpu_offload, bool(args.steps))
+    runtime = resources.runtime(model, args.cpu_offload)
+    resources.check_memory(state, runtime)
     inputs = [
         doc,
+        args.cpu_offload,
+        args.positions,
+        args.chunk_size,
         [asdict(p) for p in pool],
         args.rho,
         args.slots,
@@ -268,17 +293,24 @@ def fit(args, model, tok):
         model,
         tok,
         doc,
-        args.rho if args.rho is not None else 0.1,
+        rho,
         args.chunk_size,
         args.init,
         slots=args.slots,
+        cpu_offload=args.cpu_offload,
     )
+    if (cache.slots, cache.next_position) != (slots, next_position):
+        raise RuntimeError("Initialization disagrees with preflight")
     if model.device.type == "cuda":
         torch.cuda.synchronize(model.device)
     init_seconds = time.perf_counter() - start
     print(
         json.dumps(
             {
+                "source_tokens": len(ids),
+                "state_bytes": state,
+                "positions": positions,
+                "runtime": runtime,
                 "slots": cache.slots,
                 "next_position": cache.next_position,
                 "items": len(pool),
@@ -301,7 +333,8 @@ def fit(args, model, tok):
                 "stream": stream_id,
                 "init_seconds": init_seconds,
             }
-        )
+        ),
+        flush=True,
     )
     if args.steps:
         train(
@@ -318,12 +351,17 @@ def fit(args, model, tok):
             packs_per_step=args.packs_per_step,
             reuse=not args.no_reuse,
             truncate_answer=args.truncate_answer,
+            cpu_offload=args.cpu_offload,
             log=lambda record: print(json.dumps(record), flush=True),
         )
         if model.device.type == "cuda":
             print(
                 json.dumps(
-                    {"peak_allocated_gb": torch.cuda.max_memory_allocated(model.device) / 1e9}
+                    {
+                        "peak_allocated_gb": torch.cuda.max_memory_allocated(model.device)
+                        / 1e9,
+                        "peak_reserved_gb": torch.cuda.max_memory_reserved(model.device) / 1e9,
+                    }
                 )
             )
     cache.save(args.out, dtype=model.dtype)
@@ -333,6 +371,8 @@ def main(argv=None):
     args = build_parser().parse_args(argv)
     if args.command in ("swap-prepare", "swap-rate"):
         return swap.offline(args)
+    if args.command == "plan":
+        return resources.plan(args)
     if args.command == "demo":
         print(json.dumps(demo(args.family)))
         return
@@ -340,6 +380,8 @@ def main(argv=None):
     model, tok = lm.load(args.model, args.device)
     if args.command == "swap":
         return swap.run(args, model, tok)
+    if args.command == "link-control":
+        return link_control.run(args, model, tok)
     if args.command == "study":
         return synthesize(args, model, tok)
     if args.command == "fit":
@@ -375,8 +417,17 @@ def main(argv=None):
     if not rows or args.max_new_tokens < 1:
         raise ValueError("Supply questions and a positive response budget")
     if args.cache:
-        cache = compose([Cartridge.load(path) for path in args.cache]).to(model.device)
+        cache = compose([Cartridge.load(path) for path in args.cache])
+        length = max(len(lm.prompt_ids(tok, r["question"])) for r in rows)
+        info = resources.position_info(
+            model.config, cache.next_position, length + args.max_new_tokens - 1, args.positions
+        )
+        resources.check_positions(info)
+        if not args.cpu_offload:
+            cache.to(model.device)
     else:
+        if args.cpu_offload:
+            raise ValueError("CPU prefix offload requires --cache")
         doc = (args.whole or args.evidence_icl).read_text(encoding="utf-8")
         limit = (
             model.config.max_position_embeddings
@@ -401,6 +452,8 @@ def main(argv=None):
             prefix = lm.whole_kv(model, lm.head_tail(ids, limit))
         else:
             prefix = cache
+        if args.cpu_offload:
+            return lm.answer(model, tok, prefix, q, args.max_new_tokens, cpu_offload=True)
         return lm.answer(model, tok, prefix, q, args.max_new_tokens)
 
     if args.command == "ask":

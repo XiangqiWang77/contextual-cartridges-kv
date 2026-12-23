@@ -39,6 +39,13 @@ def prompt_ids(tokenizer, text, *, system=None):
     return tokenizer.encode(prefix + text + "\nAnswer:", add_special_tokens=False)
 
 
+def evidence_inputs(tokenizer, item):
+    """Shared tokenization for teacher forcing and paired length checks."""
+    teacher = prompt_ids(tokenizer, item.evidence + "\n\n" + item.question)
+    answer = tokenizer.encode(item.answer, add_special_tokens=False)
+    return teacher, answer
+
+
 def complete(model, tokenizer, text, limit=512, sample=True):
     text, _ = generate_turn(model, tokenizer, None, text, limit, sample)
     return text.strip()
@@ -107,9 +114,9 @@ class Reranker:
 
 
 @torch.no_grad()
-def answer(model, tokenizer, cartridge, question, limit=128):
+def answer(model, tokenizer, cartridge, question, limit=128, *, cpu_offload=False):
     """Decode with ordinary causal attention. Do not extend the stored cartridge in place."""
-    cache = cartridge.as_cache(model)
+    cache = cartridge.as_cache(model, cpu_offload=cpu_offload)
     ids = prompt_ids(tokenizer, question)
     pos = cartridge.next_position
     eos = model.generation_config.eos_token_id

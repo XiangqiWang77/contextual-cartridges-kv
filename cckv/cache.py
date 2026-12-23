@@ -9,6 +9,14 @@ from torch import nn
 from transformers import DynamicCache
 
 
+class HostCache(DynamicCache):
+    """No-grad prefill and decoding. Persist history on CPU, stage one layer at a time."""
+
+    def update(self, key_states, value_states, layer_idx, cache_kwargs=None):
+        k, v = super().update(key_states.cpu(), value_states.cpu(), layer_idx, cache_kwargs)
+        return k.to(key_states), v.to(value_states)
+
+
 class Cartridge(nn.Module):
     def __init__(self, pairs, next_position: int, family: str):
         super().__init__()
@@ -37,8 +45,7 @@ class Cartridge(nn.Module):
     def slots(self):
         return self.keys[0].size(2)
 
-    def as_cache(self, model):
-        """Each call gets a fresh mutable container. Casting preserves gradients."""
+    def validate(self, model):
         cfg = model.config
         expected = (
             1,
@@ -52,9 +59,14 @@ class Cartridge(nn.Module):
             or self.keys[0].shape != expected
         ):
             raise ValueError("Cache and model architectures differ")
-        cache = DynamicCache()
+
+    def as_cache(self, model, *, cpu_offload=False):
+        """Each call gets a fresh mutable container. Casting preserves gradients."""
+        self.validate(model)
+        cache = HostCache() if cpu_offload else DynamicCache()
+        device = "cpu" if cpu_offload else model.device
         for i, (k, v) in enumerate(zip(self.keys, self.values)):
-            cache.update(k.to(model.device, model.dtype), v.to(model.device, model.dtype), i)
+            cache.update(k.to(device, model.dtype), v.to(device, model.dtype), i)
         return cache
 
     def save(self, path, dtype=None):

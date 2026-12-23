@@ -114,6 +114,7 @@ class Study:
     citations: list = field(default_factory=list)
     passage_ids: list = field(default_factory=list)
     scart: dict = field(default_factory=dict)
+    control: dict = field(default_factory=dict)
 
 
 class Evidence(dict):
@@ -125,6 +126,39 @@ class Evidence(dict):
         self.anchor = anchor
 
 
+def candidate(group, generate, level, kind, seen, *, verify=True):
+    """Shared generation and verification. Only the caller commits a deduplication key."""
+    gate = (
+        " Combine evidence from at least two passages and cite both."
+        if level in LEVELS[3:]
+        else ""
+    )
+    prompt = GENERATOR.format(task=f"{level} {kind}".strip() or "self-contained", gate=gate)
+    source = "\n\n".join(f"[{i}] {s}" for i, s in group.items())
+    raw = generate(prompt + "\n\n" + source)
+    try:
+        obj = parse(raw)
+    except (TypeError, ValueError):
+        return None, "malformed_item"
+    x, y = obj.get("question"), obj.get("answer")
+    if not nonempty(x) or not nonempty(y):
+        return None, "missing_qa"
+    if verify:
+        if not grounded(obj, group, level):
+            return None, "unsupported_citation"
+        if normalize(x) in seen:
+            return None, "duplicate"
+    return Study(
+        x.strip(),
+        y.strip(),
+        "\n\n".join(group.values()),
+        level,
+        kind,
+        obj.get("citations", []),
+        list(group),
+    ), None
+
+
 def synthesize(groups, generate, *, plan=True, verify=True, trace=None):
     """SEB only. Cartridges conversations use synthesize_scart below."""
     seen, pool, counts = set(), [], Counter()
@@ -132,9 +166,9 @@ def synthesize(groups, generate, *, plan=True, verify=True, trace=None):
         counts["attempted"] += 1
         if trace is not None:
             trace.append({"anchor": group.anchor, "ranges": group.ranges, "item": None})
-        source = "\n\n".join(f"[{i}] {s}" for i, s in group.items())
         level = kind = ""
         if plan:
+            source = "\n\n".join(f"[{i}] {s}" for i, s in group.items())
             raw = generate(PLANNER + "\n\n" + source)
             try:
                 decision = parse(raw)
@@ -150,44 +184,14 @@ def synthesize(groups, generate, *, plan=True, verify=True, trace=None):
             ):
                 counts["unsupported_plan"] += 1
                 continue
-        gate = (
-            " Combine evidence from at least two passages and cite both."
-            if level in LEVELS[3:]
-            else ""
-        )
-        prompt = GENERATOR.format(task=f"{level} {kind}".strip() or "self-contained", gate=gate)
-        prompt += "\n\n" + source
-        raw = generate(prompt)
-        try:
-            obj = parse(raw)
-        except (TypeError, ValueError):
-            counts["malformed_item"] += 1
+        item, reason = candidate(group, generate, level, kind, seen, verify=verify)
+        if reason:
+            counts[reason] += 1
             continue
-        x, y = obj.get("question"), obj.get("answer")
-        if not nonempty(x) or not nonempty(y):
-            counts["missing_qa"] += 1
-            continue
-        if verify:
-            if not grounded(obj, group, level):
-                counts["unsupported_citation"] += 1
-                continue
-            if normalize(x) in seen:
-                counts["duplicate"] += 1
-                continue
-        seen.add(normalize(x))
+        seen.add(normalize(item.question))
         if trace is not None:
             trace[-1]["item"] = len(pool)
-        pool.append(
-            Study(
-                x.strip(),
-                y.strip(),
-                "\n\n".join(group.values()),
-                level,
-                kind,
-                obj.get("citations", []),
-                list(group),
-            )
-        )
+        pool.append(item)
         counts["accepted"] += 1
     return pool, dict(counts)
 
@@ -273,7 +277,12 @@ def check_pool(pool, expected=None):
     protocols = set()
     for item in pool:
         info = item.scart
-        if info:
+        if item.control:
+            arm = item.control.get("arm")
+            if info or arm not in ("ranked", "random") or not item.passage_ids:
+                raise ValueError("Invalid linking control")
+            protocols.add("paired-" + arm)
+        elif info:
             expected_protocol = seeds.GENERIC if info["family"] == "generic" else seeds.PROTOCOL
             if (
                 info["family"] not in (*seeds.FAMILIES, "generic")
@@ -286,6 +295,7 @@ def check_pool(pool, expected=None):
         else:
             protocols.add("linked_passages" if item.passage_ids else "unversioned")
     wanted = {"scart": seeds.PROTOCOL, "generic": seeds.GENERIC, "seb": "linked_passages"}
+    wanted.update({k: k for k in ("paired-ranked", "paired-random")})
     if len(protocols) != 1 or (expected and protocols != {wanted[expected]}):
         raise ValueError("Study pool mismatch. Regenerate this pool before training.")
     return protocols.pop()

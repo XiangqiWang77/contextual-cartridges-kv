@@ -60,7 +60,7 @@ def test_audit_scores_use_different_pool_samples():
     sample = POOL + [{"question": "Other", "answer": "green"}] * 3
     assert d.utility(QUESTIONS, sample, "f1", sample=5)["top5_utility"] == pytest.approx(0.2)
     with pytest.raises(ValueError):
-        d.utility(QUESTIONS, sample, "f1")
+        d.utility(QUESTIONS, sample, "f1", sample=6)
     r = d.coverage(QUESTIONS, POOL, CALLS, [5, 5], "f1", budget=10)
     assert r["tokens_used"] == [10] * 5
     assert r["multiple"] == r["single"] == {"view": 1, "gold": 1}
@@ -96,7 +96,7 @@ def test_scart_cli_uses_random_windows_and_separate_trace(tmp_path, monkeypatch,
     for name in ("single", "scart"):
         cli.main(["study", str(src), "--pool", name, "--trace", str(log), "--out", str(pool)])
         rows, ranges = read_lines(pool), read_lines(log)
-        assert len(rows) == len(ranges) == 10
+        assert len(rows) == len(ranges) == 250
         assert len({len(r["evidence"]) for r in rows}) > 1
         for i, row in enumerate(rows):
             a, b = ranges[i]["ranges"][0]

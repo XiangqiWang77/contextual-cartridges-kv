@@ -1,7 +1,6 @@
 """Evidence-based self-study. Gold questions and answers never enter synthesis."""
 
 import json
-import math
 import random
 import re
 import unicodedata
@@ -9,6 +8,10 @@ from collections import Counter
 from dataclasses import dataclass, field
 
 from . import seeds
+
+# Sections 3.3 and 4 count draws before filtering, independent of document length.
+DRAWS = 250
+NEIGHBORS = {"longhealth": 4, "qasper": 3, "mtob": 3, "plain": 3}
 
 LEVELS = ("Remember", "Understand", "Apply", "Analyze", "Evaluate", "Create")
 TYPES = ("Factual", "Conceptual", "Procedural", "Metacognitive")
@@ -50,21 +53,23 @@ def passages(tokenizer, document, size=512):
     return [document[a:b] for a, b in zip(cuts, cuts[1:] + [len(document)])]
 
 
+def ranked_group(texts, anchor, rank, neighbors, rankings=None):
+    """Eq. (3). Rank without the anchor and return IDs in document order."""
+    if not neighbors or len(texts) < 2:
+        return [anchor]
+    others = [i for i in range(len(texts)) if i != anchor]
+    scores = dict(zip(others, rank(texts[anchor], [texts[i] for i in others]), strict=True))
+    if rankings is not None:
+        rankings.append({"anchor": anchor, "scores": scores})
+    ordered = sorted(others, key=scores.__getitem__, reverse=True)
+    return sorted([anchor, *ordered[:neighbors]])
+
+
 def link(texts, rank, neighbors=3, rankings=None):
-    """Eq. (4). Rank without the anchor, then restore source order."""
-    for anchor, text in enumerate(texts):
-        others = [i for i in range(len(texts)) if i != anchor]
-        if neighbors and others:
-            scores = list(rank(text, [texts[i] for i in others]))
-            if rankings is not None:
-                rankings.append(
-                    {"anchor": anchor, "scores": dict(zip(others, scores, strict=True))}
-                )
-            ordered = sorted(zip(others, scores, strict=True), key=lambda pair: -pair[1])
-            group = [anchor] + [i for i, _ in ordered[:neighbors]]
-        else:
-            group = [anchor]
-        yield {str(i): texts[i] for i in sorted(group)}
+    """Exhaustive retrieval diagnostic, independent of the sampled training anchors."""
+    for anchor in range(len(texts)):
+        ids = ranked_group(texts, anchor, rank, neighbors, rankings)
+        yield {str(i): texts[i] for i in ids}
 
 
 def parse(text):
@@ -114,9 +119,10 @@ class Study:
 class Evidence(dict):
     """Text keyed by local IDs. Ranges are only for post-hoc diagnostics."""
 
-    def __init__(self, passages, ranges):
+    def __init__(self, passages, ranges, *, anchor=None):
         super().__init__(passages)
         self.ranges = ranges
+        self.anchor = anchor
 
 
 def synthesize(groups, generate, *, plan=True, verify=True, trace=None):
@@ -125,7 +131,7 @@ def synthesize(groups, generate, *, plan=True, verify=True, trace=None):
     for group in groups:
         counts["attempted"] += 1
         if trace is not None:
-            trace.append({"ranges": group.ranges, "item": None})
+            trace.append({"anchor": group.anchor, "ranges": group.ranges, "item": None})
         source = "\n\n".join(f"[{i}] {s}" for i, s in group.items())
         level = kind = ""
         if plan:
@@ -296,20 +302,36 @@ def random_windows(n, seed, draws, low=512, high=4096):
         yield start, start + length
 
 
-def isolated(tokenizer, document, seed, draws=None, *, low=512, high=4096):
+def isolated(tokenizer, document, seed, draws=DRAWS, *, low=512, high=4096):
     """SCart. Preserve repeated occurrences and allow windows across any boundary."""
     ids = tokenizer.encode(document, add_special_tokens=False)
-    if draws is None:
-        draws = math.ceil(len(ids) / 512)  # match the default number of SEB anchors
     for start, end in random_windows(len(ids), seed, draws, low, high):
         text = tokenizer.decode(ids[start:end], clean_up_tokenization_spaces=False)
         yield Evidence({"0": text}, [[start, end]])
 
 
-def linked_groups(tokenizer, document, size, rank, neighbors, rankings=None):
-    """Record every evidence group, including calls later filtered out of the pool."""
+def linked_groups(
+    tokenizer, document, size, rank, neighbors, rankings=None, *, seed=42, draws=DRAWS
+):
+    """Algorithm 1. Draw anchors with replacement and synthesize afresh on every draw."""
+    if draws < 1 or neighbors < 0:
+        raise ValueError("Need positive draws and nonnegative neighbors")
     texts = passages(tokenizer, document, size)
     n = len(tokenizer.encode(document, add_special_tokens=False))
-    for group in link(texts, rank, neighbors, rankings):
-        ranges = [[int(i) * size, min(n, (int(i) + 1) * size)] for i in group]
-        yield Evidence(group, ranges)
+    rng = random.Random(seed)
+    groups = {}
+    for _ in range(draws):
+        anchor = rng.randrange(len(texts))
+        if anchor not in groups:
+            groups[anchor] = ranked_group(texts, anchor, rank, neighbors, rankings)
+        ids = groups[anchor]
+        ranges = [[i * size, min(n, (i + 1) * size)] for i in ids]
+        yield Evidence({str(i): texts[i] for i in ids}, ranges, anchor=anchor)
+
+    # The optional retrieval audit needs every anchor, including unsampled ones.
+    # These additional rankings never produce QA items or call traces.
+    if rankings is not None:
+        for anchor in range(len(texts)):
+            if anchor not in groups:
+                ranked_group(texts, anchor, rank, neighbors, rankings)
+        rankings.sort(key=lambda row: row["anchor"])

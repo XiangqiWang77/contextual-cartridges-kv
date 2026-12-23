@@ -20,6 +20,10 @@ case "$metric" in
   chrf) dataset=mtob ;;
   *) echo 'Choose accuracy, f1 or chrf' >&2; exit 2 ;;
 esac
+if [[ -n ${SEB_NEIGHBORS:-} && ! $SEB_NEIGHBORS =~ ^[34]$ ]]; then
+  echo 'SEB_NEIGHBORS must be 3 or 4 for the paper sweep.' >&2
+  exit 2
+fi
 python -m cckv.seeds
 mkdir -p "$out"
 for seed in 42 43 44; do
@@ -30,18 +34,20 @@ for seed in 42 43 44; do
     mkdir -p "$root"
     expected=seb
     settings=(--pool seb)
+    if [[ -n ${SEB_NEIGHBORS:-} ]]; then settings+=(--neighbors "$SEB_NEIGHBORS"); fi
     if [[ $pool == single ]]; then
       expected=scart
-      settings=(--pool scart --scart-seeds five --dataset "$dataset")
+      settings=(--pool scart --scart-seeds five)
     fi
-    python -m cckv study "$doc/document.txt" --model "$model" "${settings[@]}" --seed "$seed" \
+    python -m cckv study "$doc/document.txt" --model "$model" "${settings[@]}" \
+      --dataset "$dataset" --draws 250 --seed "$seed" \
       --trace "$root/calls.jsonl" --out "$root/pool.jsonl" > "$root/counts.json"
     for rho in "${budgets[@]}"; do
       for init in am first; do
         run="$root/$rho/$init"
         mkdir -p "$run"
         python -m cckv fit --expect-pool "$expected" "$doc/document.txt" --model "$model" --study "$root/pool.jsonl" \
-          --init "$init" --rho "$rho" --seed "$seed" --measure-every "${MEASURE_EVERY:-0}" --out "$run/z.safetensors" \
+          --init "$init" --rho "$rho" --steps 4096 --pack 2048 --seed "$seed" --measure-every "${MEASURE_EVERY:-0}" --out "$run/z.safetensors" \
           > "$run/train.jsonl"
         python -m cckv eval --model "$model" --cache "$run/z.safetensors" --metric "$metric" \
           --questions "$doc/questions.jsonl" --out "$run/predictions.jsonl" > "$run/score.json"

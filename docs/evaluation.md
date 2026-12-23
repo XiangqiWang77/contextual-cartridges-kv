@@ -30,7 +30,7 @@ For QASPER Parquet input install `python -m pip install -e '.[parquet]'` and pas
 
 ## Budget and seed sweep
 
-The script runs the four variants on **one document and one model**. It reuses each pool across initializations and budgets, runs seeds 42, 43 and 44 at 10% and uses seed 42 at 5%, 15% and 20%. This costs 24 fits of 4,096 updates each. Output includes raw predictions, training logs, final caches and study counts. Choose a fresh output directory for each run.
+The script runs the four variants on **one document and one model**. It reuses each pool across initializations and budgets, runs seeds 42, 43 and 44 at 10% and uses seed 42 at 5%, 15% and 20%. This costs 24 fits of 4,096 updates each, with one packed sequence of up to 2,048 tokens per update. Both pools use 250 draws per document and seed. Each seed has two study files shared across cache initializations and budgets. Filtering can reduce the number of retained examples. Output includes raw predictions, training logs, final caches and study counts. Choose a fresh output directory for each run. The script selects the dataset from the metric. Set `SEB_NEIGHBORS=3` or `SEB_NEIGHBORS=4` to override the task default.
 
 ```bash
 MODEL=Qwen/Qwen3-4B-Instruct-2507
@@ -43,5 +43,7 @@ For a full dataset, repeat the script per document and pass all matching output 
 ```bash
 python -m cckv.report runs/lh/patient_* --metric accuracy --draws 2000
 ```
+
+Each `counts.json` records the seed, task, model, attempts, accepted and rejected counts, pool digest and sampling settings. The training log header records the same digest and the training settings. Each step logs the actual number of supervised tokens. For a paper sweep, the report checks both pool digests, sampling budgets, initialization, seed, pack and training schedule. Earlier runs without those records remain on disk and need a separate analysis.
 
 The report pools rows across documents before scoring. It checks that question order, references and choices agree across runs. The 10% summary gives the mean and sample standard deviation across seeds. The budget summary gives the mean over four settings and the bootstrap standard error from resampling the same question indices across budgets. Corpus chrF is recomputed for each resample.

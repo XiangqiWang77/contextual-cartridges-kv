@@ -4,13 +4,14 @@ import argparse
 import json
 import math
 import random
+import re
 from collections import Counter, defaultdict
 from itertools import groupby
 from pathlib import Path
 from statistics import mean, median
 
-from .evaluate import read_lines, score, token_f1, write_lines
-from .study import LEVELS, normalize
+from .evaluate import read_lines, score, write_lines
+from .study import DRAWS, LEVELS, normalize
 
 SIZE = 512
 
@@ -87,17 +88,58 @@ def split_report(rows, calls, rho, metric=None):
     }
 
 
-def utility(rows, pool, metric, seed=42, sample=500):
-    """Table 6. Sample once per document. Retrieve by question text only."""
+def tfidf_top_five(query, candidates):
+    """Rank by question text only. Use smoothed IDF fit to this draw, with stable ties."""
+
+    def terms(text):
+        return Counter(re.findall(r"\w+", text.casefold()))
+
+    docs = [terms(item["question"]) for item in candidates]
+    df = Counter(term for doc in docs for term in doc)
+    idf = {t: 1 + math.log((1 + len(docs)) / (1 + n)) for t, n in df.items()}
+
+    def vector(counts):
+        vec = {t: count * idf[t] for t, count in counts.items() if t in idf}
+        norm = math.sqrt(sum(x * x for x in vec.values())) or 1
+        return {t: x / norm for t, x in vec.items()}
+
+    q = vector(terms(query))
+
+    def similarity(i):
+        return sum(q.get(t, 0) * val for t, val in vector(docs[i]).items())
+
+    return [candidates[i] for i in sorted(range(len(docs)), key=similarity, reverse=True)[:5]]
+
+
+def utility(rows, pool, metric, seed=42, sample=None):
+    """Table 7. Average five answer scores, using the retained pool by default."""
+    if sample is None:
+        sample = min(len(pool), DRAWS)
     if not rows or not 5 <= sample <= len(pool):
         raise ValueError("Need questions and at least the requested audit sample (minimum 5)")
     subset = random.Random(seed).sample(pool, sample)
     per_question = []
     for row in rows:
         query = row.get("audit_question", row["question"])
-        nearest = sorted(subset, key=lambda p: -token_f1(p["question"], query))[:5]
+        nearest = tfidf_top_five(query, subset)
         per_question.append(mean(answer_score(row, p, metric) for p in nearest))
     return {"sample": sample, "top5_utility": mean(per_question), "per_question": per_question}
+
+
+def answer_match(rows, pool, seed=42, sample=DRAWS, draws=5):
+    """Appendix C, Table 3. Best of five in sentence chrF units for each independent draw."""
+    if not rows or draws < 1 or not 5 <= sample <= len(pool):
+        raise ValueError("Need test rows, positive draws and enough study items per draw")
+    rng = random.Random(seed)
+    values = []
+    for row in rows:
+        query = row.get("audit_question", row["question"])
+        best = []
+        for _ in range(draws):
+            nearest = tfidf_top_five(query, rng.sample(pool, sample))
+            best.append(max(answer_score(row, p, "chrf") for p in nearest) * 100)
+        values.append(mean(best))
+    return {"sample": sample, "draws": draws, "mean_chrf": mean(values), "per_question": values}
 
 
 def answer_score(row, item, metric):
@@ -106,7 +148,7 @@ def answer_score(row, item, metric):
 
 
 def coverage(rows, pool, calls, lengths, metric, seed=42, budget=40000, draws=5):
-    """Table 7. Sample complete items without replacement within each draw."""
+    """Figure 15. Sample complete items without replacement within each draw."""
     views = groups(rows, calls)
     indexed = [(c["item"], v) for c, v in zip(calls, views) if c["item"] is not None]
     if [i for i, _ in indexed] != list(range(len(pool))):
@@ -225,6 +267,8 @@ def run(args):
         return split_report(rows, read_lines(args.trace), args.rho, args.metric)
     if args.task == "utility":
         return utility(rows, read_lines(args.pool), args.metric, args.seed, args.sample)
+    if args.task == "answer-match":
+        return answer_match(rows, read_lines(args.pool), args.seed, args.sample, args.draws)
     if args.task == "profile":
         if not rows:
             raise ValueError("Empty pool")
@@ -260,7 +304,7 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="task", required=True)
-    for name in ("map", "splits", "links", "utility", "coverage", "profile"):
+    for name in ("map", "splits", "links", "utility", "coverage", "profile", "answer-match"):
         p = sub.add_parser(name)
         p.add_argument("rows", type=Path)
         if name == "map":
@@ -274,7 +318,7 @@ def main():
             p.add_argument(
                 "--metric", choices=["accuracy", "f1", "chrf"], required=name != "splits"
             )
-        if name in {"coverage", "utility"}:
+        if name in {"coverage", "utility", "answer-match"}:
             p.add_argument("--pool", type=Path, required=True)
             p.add_argument("--seed", type=int, default=42)
         if name == "coverage":
@@ -284,7 +328,10 @@ def main():
         if name == "splits":
             p.add_argument("--rho", type=float, default=0.1)
         if name == "utility":
-            p.add_argument("--sample", type=int, default=500)
+            p.add_argument("--sample", type=int, help="default up to 250 accepted items")
+        if name == "answer-match":
+            p.add_argument("--sample", type=int, default=DRAWS)
+            p.add_argument("--draws", type=int, default=5)
         if name == "links":
             p.add_argument("--rankings", type=Path, required=True)
     print(json.dumps(run(parser.parse_args()), allow_nan=False))

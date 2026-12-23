@@ -76,6 +76,7 @@ def mtob(path, test, words):
     document = path.read_text(encoding="utf-8") + "\n\n" + words.read_text(encoding="utf-8")
     questions = [
         {
+            "audit_question": row["original"],
             "question": "Translate from Kalamang to English. Give only the translation.\n"
             + row["original"],
             "references": [row["ground_truth"]],

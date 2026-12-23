@@ -15,7 +15,7 @@ cckv eval --model "$MODEL" --evidence-icl "$DOC" --retrieve 4 \
 
 Whole KV prefills contiguous blocks into one continuing cache. For an overlong input such as MTOB, reserve the longest prompt and generation allowance and use the head and tail of the document that fit. Evidence ICL reranks 512-token passages separately for each question. The local default uses four passages restored to document order. For zero-shot composition supply two or three independent files to `cckv eval --cache` and score each target task separately. SnapKV, bias-augmented Attention Matching and the seven-template SPA generator are external baselines.
 
-## Diagnostic splits (Appendix C, Figure 8)
+## Diagnostic splits (Appendix C, Figure 9)
 
 Supply one of the following fields on each evaluation question. The adapters preserve these optional fields if supplied. The original benchmark annotations may require alignment to the assembled text.
 
@@ -43,7 +43,7 @@ A token belongs to a span if their character intervals overlap. Map token $i$ to
 - **Seen together** requires $G\subseteq V_j$ for at least one call, including attempted calls rejected by the QA filter. Otherwise the question is **never seen together**.
 - **View** averages $|G\cap(\bigcup_j V_j)|/|G|$ across questions. Two separate calls can yield full View and still count as never seen together.
 
-A partial overlap at the edge of a random window is ambiguous. This implementation counts a passage as visible when a range contains all of it, including a shorter final passage. The default SEB segments align with these boundaries. For direct comparisons of methods, apply the **same** reference trace to all prediction files so that the split membership is fixed.
+A partial overlap at the edge of a random window is ambiguous. This implementation counts a passage as visible when a range contains all of it, including a shorter final passage. The default SEB segments align with these boundaries. Every attempted SEB draw logs its anchor ID, token ranges and accepted item index (null on rejection). Requesting `--rankings` also scores any unsampled anchors for Eq. (3) diagnostics, without adding calls to the synthesis trace. For direct comparisons of methods, apply the **same** reference trace to all prediction files so that the split membership is fixed.
 
 ## Study pools and retrieval (Tables 6–8)
 
@@ -51,7 +51,7 @@ A partial overlap at the edge of a random window is ambiguous. This implementati
 python -m cckv.diagnostics profile runs/eb.jsonl
 python -m cckv.diagnostics links runs/mapped.jsonl --rankings runs/ranks.jsonl
 python -m cckv.diagnostics utility runs/mapped.jsonl --metric f1 \
-  --pool data/large_audit_pool.jsonl --sample 500
+  --pool runs/eb.jsonl
 python -m cckv.diagnostics coverage runs/mapped.jsonl --metric f1 \
   --pool data/large_audit_pool.jsonl --trace data/large_audit_calls.jsonl \
   --tokenizer "$MODEL" --budget 40000 --draws 5 --count qa
@@ -62,10 +62,11 @@ cckv audit data/large_audit_pool.jsonl --model "$MODEL" --sample 100 \
 
 - **Distinct** divides the number of normalized question strings by the pool size. **Bloom TV** uses independent Prompt 3 labels and half the sum of absolute differences between the six percentage shares. Unclassified responses are counted separately. Use raw question text in `audit_question` when the model-facing prompt contains choices or answer instructions.
 - **Links** evaluates every gold anchor of each multi-passage question. Rank all other passages by descending score with passage index as a tie-break. nDCG@10 uses binary gains and $1/\log_2(j+1)$ discounts for one-based rank $j$, normalized by the ideal ranking. Recall@5 divides relevant hits in the top five by the number of other gold passages. Average both over question-anchor pairs. Link AUROC compares unique directed links across eligible anchors. A pair is positive if it co-occurs in any gold set. Equal scores receive half credit. A missing class yields `null`. A different retriever can supply the same JSONL schema, such as `{"anchor":0,"scores":{"1":0.7,"2":0.2}}` for a three-passage document.
-- **Top-5 utility** draws a separate sample of 500 pairs per document without replacement. Rank questions using only normalized question token F1, then average the five answer scores and average over questions. The text similarity function is a local choice. A one-sweep training pool may be too small for this audit. Supply a larger pool or explicitly lower `--sample` for a functional check.
+- **Top-5 utility (Table 7)** uses the accepted items from a 250-candidate pool. When supplied a larger pool, the default samples 250 items without replacement. The report records the sample size and requires at least five items. Rank by question-only TF-IDF cosine similarity. Use the mean of five answer scores on a 0–1 scale.
+- **MTOB answer match (Table 3)** uses five independent draws of 250 study questions per test sentence. Rank by TF-IDF, take the maximum sentence chrF among the five nearest answers, then average over draws. Scores are on a 0–100 scale. Run `python -m cckv.diagnostics answer-match data/mtob/book/questions.jsonl --pool data/mtob_audit_pool.jsonl`. Supply a separate audit pool of at least 250 retained items for sampling without replacement within a draw. Do not top up the training pool. Use the per-question output for the evidence-share analysis. The TF-IDF implementation uses case-folded word counts, smoothed IDF fitted on each candidate sample, L2 normalization and sample order to break ties.
 - **Gold coverage** takes the best synthetic answer score per test question in each equal-budget draw, then averages over five draws. Use an unambiguous gold-option hit, maximum reference token F1, or sentence chrF divided by 100. Each draw shuffles accepted items and packs whole items without replacement up to 40,000 tokens. The default token count uses the question, a newline and the answer. Use `--count evidence` for an evidence-token budget. The script reports actual token usage and View from those same accepted calls. It rejects undersized pools. The token accounting and handling of partially visible passages are implementation conventions.
 
-## Matched convergence and comparisons (Tables 3–5, Figure 7)
+## Matched convergence and comparisons (Tables 1, 4 and 5, Figures 7 and 8)
 
 ```bash
 MEASURE_EVERY=1 bash scripts/sweep.sh data/lh/patient_01 "$MODEL" accuracy runs/lh/patient_01

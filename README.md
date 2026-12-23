@@ -6,11 +6,25 @@ Train a reusable KV prefix for one document while keeping the language model fro
 
 This implementation covers Algorithm 1, the four initialization and study combinations, the three evidence-based synthesis ablations, and the paired order test in Figure 3. The repository contains an offline CPU demo, a training CLI, evaluation tools and tests. Benchmark data, model weights and precomputed paper results are excluded.
 
+## Paper protocol
+
+Both study pools make **250 candidate attempts per document and seed** before filtering (§§3.3–4, Algorithm 1). SEB samples a 512-token anchor uniformly with replacement on every attempt. It reranks the other passages, restores document order and runs fresh planning and generation even when an anchor repeats. Rejected candidates consume their draw. SCart independently draws 250 random windows. Each initialization reuses the same saved pool at every budget.
+
+| Dataset profile | Neighbors per anchor | Maximum source tokens per SEB group |
+| --- | ---: | ---: |
+| LongHealth | 4 | 2,560 |
+| QASPER | 3 | 2,048 |
+| MTOB or unlabelled text | 3 | 2,048 |
+
+The QA profiles follow the group lengths in Table 7. The paper permits three or four neighbors and does not specify a separate MTOB value. Three is the implementation default for MTOB. Use `--neighbors 4` to select the other setting. A short document contributes only the available passages. Set `--dataset` for raw text or use the `dataset.json` written by the data adapters.
+
+The commands below implement the paper protocol. Historical study files, held-out row selections and per-seed predictions are not bundled. To rerun the comparison, generate new pools in a fresh output directory. Earlier versions made one attempt per passage by default. Their artifacts do not establish results under the 250-attempt protocol.
+
 ## Cartridges baseline
 
 **First-k + SCart** uses the [original five seed families](docs/cartridges.md). Each independent conversation samples structuring, summarization, question, use case or creative with equal probability. The same frozen model generates a user request and then answers it in a fresh chat. Only the first speaker sees the seed. Distillation replays the answerer's context and exact continuation IDs.
 
-The first SCart call fetches the public prompt definitions at a pinned upstream revision. The loader validates the file hash and reads string literals without executing downloaded code. Run `python -m cckv.seeds` to preload the resource or follow the [offline instructions](docs/cartridges.md). The previous joint JSON pools must be regenerated before comparison.
+The first SCart call fetches the public prompt definitions at a pinned upstream revision. The loader validates the file hash and reads string literals without executing downloaded code. Run `python -m cckv.seeds` to preload the resource or follow the [offline instructions](docs/cartridges.md). Regenerate older joint JSON pools before comparison.
 
 [Exact sampler](cckv/seeds.py) · [Conversation generation](cckv/study.py) · [Five vs. generic ablation](scripts/scart_ablation.sh) · [Training and reproduction scope](docs/cartridges.md)
 
@@ -18,7 +32,7 @@ The first SCart call fetches the public prompt definitions at a pinned upstream 
 
 **SCart (§2)** draws an integer length uniformly from 512 to 4,096 tokens, then a start uniformly from all valid offsets at that length. The context contains the sampled text and an optional corpus description, with no location labels. Windows can overlap or cross boundaries. The training pack size of 2,048 is independent of this sampling rule.
 
-**Swap follow rate (§3.1, Appendix A.1)** uses four A-minus-B logit gaps per question. For each cache subtract the reversed option order from the original order. Subtract the resulting preference on the swapped cache from that on the original cache. A positive difference scores 1, a tie 0.5, and a negative difference 0. Report 100 times the mean. A shift toward the new neighbor counts even when the top choice stays the same.
+**Swap follow rate (§3.1, Appendix A.2)** uses four A-minus-B logit gaps per question. For each cache subtract the reversed option order from the original order. Subtract the resulting preference on the swapped cache from that on the original cache. A positive difference scores 1, a tie 0.5, and a negative difference 0. Report 100 times the mean. A shift toward the new neighbor counts even when the top choice stays the same.
 
 [Definitions, worked example and Figure 3 commands](docs/order.md) · [Window sampler](cckv/study.py) · [Pair construction and scoring](cckv/swap.py) · [Appendix diagnostics](docs/diagnostics.md)
 
@@ -63,8 +77,9 @@ Start with a UTF-8 document at `data/document.txt`. The default study command us
 
 ```bash
 MODEL=Qwen/Qwen3-4B-Instruct-2507
-cckv study data/document.txt --model "$MODEL" --neighbors 3 \
-  --seed 42 --out runs/eb.jsonl --trace runs/calls.jsonl --rankings runs/ranks.jsonl
+mkdir -p runs
+cckv study data/document.txt --model "$MODEL" --dataset longhealth --draws 250 \
+  --seed 42 --out runs/eb.jsonl --trace runs/calls.jsonl > runs/counts.json
 cckv fit data/document.txt --model "$MODEL" --init am --rho 0.10 \
   --study runs/eb.jsonl --steps 4096 --pack 2048 --seed 42 \
   --out runs/document.safetensors > runs/training.jsonl
@@ -72,7 +87,7 @@ cckv ask --model "$MODEL" --cache runs/document.safetensors \
   --question 'What changed between the first and last observations?'
 ```
 
-Study synthesis and initialization are independent. Saving the pool first allows both initializations and all four budgets to consume the same questions. Inspect the printed rejection counts and sample the JSONL before a long run. An empty pool stops the command. Very short documents may have a single anchor. For a small functional test use `--passage-size 40` or the supplied pool.
+Study synthesis and initialization are independent. Saving the pool first allows both initializations and all four budgets to consume the same questions. Inspect the rejection counts in `runs/counts.json` and sample the JSONL before a long run. An empty pool stops the command. Very short documents may have a single anchor. For a small functional test use `--draws 4 --passage-size 40` or the supplied pool.
 
 ### How the implementation maps to the paper
 
@@ -81,12 +96,12 @@ Study synthesis and initialization are independent. Saving the pool first allows
 | SCart, §2 | Independently sample a length and a valid start per item. Keep source offsets out of the teacher input. | [study.py](cckv/study.py) |
 | Paired order test, Figure 3 | Hold the anchor and candidates fixed across caches. Score both label orders on each cache. | [swap.py](cckv/swap.py) · [swap.sh](scripts/swap.sh) |
 | AM-Init, §3.2 | Prefill independent chunks of at most 4,096 tokens at their source positions. Keep the highest-mass keys and solve for values in FP32. | [am.py](cckv/am.py) |
-| Evidence linking, Eq. 4 | Treat every 512-token passage as an anchor. Score every other passage, take 3 or 4 neighbors and restore document order. | [study.py](cckv/study.py) · [lm.py](cckv/lm.py) |
+| Evidence linking, Eq. (3) | Draw 250 anchors with replacement. Score all other passages per distinct anchor, keep 3 or 4 neighbors and restore document order. | [study.py](cckv/study.py) · [lm.py](cckv/lm.py) |
 | Planning and verification, §3.3 | Select one of six Bloom levels and four knowledge types. Require exact quotes and multi-passage support for the top three levels. Deduplicate across anchors. | [study.py](cckv/study.py) |
-| Distillation, Eq. 3 | Precompute bounded-teacher top-k targets. Optimize only KV on answer tokens in isolated packed sequences. | [distill.py](cckv/distill.py) |
+| Distillation, Eq. (2) | Precompute bounded-teacher top-k targets. Optimize only KV on answer tokens in isolated packed sequences. | [distill.py](cckv/distill.py) |
 | Reuse and composition, §5.6 | Export plain key/value tensors and concatenate independent prefixes on their sequence axis. | [cache.py](cckv/cache.py) |
 | Diagnostic splits and audits, Appendices C and E | Map evidence spans, assess co-visibility, coverage, linking and Bloom profiles. | [diagnostics.py](cckv/diagnostics.py) |
-| Statistics, Appendices D–F | Bootstrap questions, compare fixed methods over seeds, and aggregate matched training runs. | [report.py](cckv/report.py) · [compare.py](cckv/compare.py) |
+| Statistics, Appendices C–E | Bootstrap questions, compare fixed methods over seeds, and aggregate matched training runs. | [report.py](cckv/report.py) · [compare.py](cckv/compare.py) |
 
 ### Controlled comparisons
 

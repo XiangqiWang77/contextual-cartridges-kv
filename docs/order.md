@@ -1,6 +1,6 @@
 # Random windows and swap follow rate
 
-Section 2 defines the training sampler. Section 3.1 and Appendix A.1 define a separate paired evaluation. The scorer never sends probes or correct neighbors into training.
+Section 2 defines the training sampler. Section 3.1 and Appendix A.2 define a separate paired evaluation. The scorer never sends probes or correct neighbors into training.
 
 ## What is a random chunk?
 
@@ -12,12 +12,12 @@ Section 2 defines the training sampler. Section 3.1 and Appendix A.1 define a se
 
 For $n\ge4096$, each allowed length has probability $1/3585$ and a particular start-length pair has probability $1/[3585(n-L+1)]$. Sampling all possible intervals with equal probability would overweight shorter lengths. The sampler draws with replacement, so windows may repeat, overlap, or straddle any fixed boundary. Identical text at different starts keeps its multiplicity.
 
-**Conventions for underspecified cases.** A document shorter than 512 tokens yields the whole document. Empty documents fail. Unless `--draws` is supplied, we make $\lceil n/512\rceil$ attempts to match the number of default SEB anchors. This controls attempts, not accepted count. The number of draws and seed are experiment inputs. There is no fixed 2,048-token grid for SCart. The 2,048-token pack size controls the student training batch. AM-Init independently uses text-aligned chunks of up to 4,096 tokens. SEB uses 512-token passages.
+**Conventions for underspecified cases.** A document shorter than 512 tokens yields the whole document. Empty documents fail. Each pool makes 250 attempts per document by default (§4). For SCart each attempt samples a length and start. SEB instead draws an anchor with replacement. `--draws` overrides the attempt count for either pool. The accepted count can be smaller after filtering. The number of draws and seed are experiment inputs. There is no fixed 2,048-token grid for SCart. The 2,048-token pack size controls the student training batch. AM-Init independently uses text-aligned chunks of up to 4,096 tokens. SEB uses 512-token passages.
 
 ```bash
 MODEL=Qwen/Qwen3-4B-Instruct-2507
 cckv study data/document.txt --model "$MODEL" --pool scart --seed 42 \
-  --window-min 512 --window-max 4096 --draws 100 \
+  --window-min 512 --window-max 4096 --draws 250 \
   --out runs/scart.jsonl --trace runs/calls.jsonl
 ```
 
@@ -35,7 +35,7 @@ PY
 
 ## Why order can be unobservable
 
-Proposition 1 requires both the same First-k prefix **and** the same multiset of token windows at *each* allowed length. In the token sequences $P G U G V G$ and $P G V G U G$, a repeated guard $G$ at least as long as the largest window prevents one window from touching both $U$ and $V$. Pairing identical windows by occurrence preserves the sampling law. Under these conditions the independently trained cache scores are exchangeable. Counting ties as half gives an expected rate of 50%. The [test](../tests/test_windows.py) enumerates a small example including repeated windows.
+A sufficient condition for the random-window control to be order-blind is an identical First-k prefix and an identical multiset of windows at each allowed length. In the token sequences $P G U G V G$ and $P G V G U G$, a repeated guard $G$ at least as long as the largest window prevents one window from touching both $U$ and $V$. Pairing identical windows by occurrence preserves the sampling law. Under these conditions the independently trained cache scores are exchangeable. Counting ties as half gives an expected rate of 50%. The [test](../tests/test_windows.py) enumerates a small example including repeated windows.
 
 Ordinary swaps can change boundary windows. Equal prefixes alone do not imply this result. The Figure 3 driver checks the prefix and reports the actual measurements. It makes no window-multiset assumption about ordinary documents.
 
@@ -72,7 +72,7 @@ cckv swap-rate examples/gaps.jsonl
 
 ## Run the paired experiment
 
-The paper specifies the cue direction and score. It leaves the exact chunk boundaries, pair list and cue lengths open. By default each blank-line-delimited paragraph is a chunk. `--separator` selects another literal separator. Choose distinct, zero-based chunk indices beyond the prefix. The default cue and candidate excerpts contain up to six words from the neighboring edges. Use `--words` to change this. Ambiguous cues, unchanged candidates and missing neighbors are skipped. A pair with no usable probes fails.
+Appendix C uses natural paragraphs split on blank lines and excerpts of up to six words. The precise list of paragraph pairs is not distributed. `--separator` selects another literal separator. Choose distinct, zero-based chunk indices beyond the prefix. The default cue and candidate excerpts contain up to six words from the neighboring edges. Use `--words` to change this. Ambiguous cues, unchanged candidates and missing neighbors are skipped. A pair with no usable probes fails.
 
 ```bash
 cckv swap-prepare examples/document.txt --left 1 --right 2 --words 6 --out runs/pair

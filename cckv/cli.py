@@ -43,14 +43,24 @@ def build_parser():
     syn.add_argument(
         "--dataset",
         choices=tuple(study.DESCRIPTIONS),
-        help="Appendix C.2 context description for SCart",
+        help="task profile for context descriptions and evidence-group size",
     )
     syn.add_argument("--patients", type=int, default=10, help="LongHealth corpus patient count")
     syn.add_argument("--reranker", default=lm.RERANKER)
-    syn.add_argument("--neighbors", type=int, choices=(0, 3, 4), default=3)
+    syn.add_argument(
+        "--neighbors",
+        type=int,
+        choices=(0, 3, 4),
+        help="related passages per anchor (LongHealth 4, otherwise 3, ablation 0)",
+    )
     syn.add_argument("--passage-size", type=int, default=512)
     syn.add_argument("--rank-batch", type=int, default=8)
-    syn.add_argument("--draws", type=int, help="SCart attempts (default one per 512 tokens)")
+    syn.add_argument(
+        "--draws",
+        type=int,
+        default=study.DRAWS,
+        help="candidate attempts per document before filtering for either pool (default 250)",
+    )
     syn.add_argument("--window-min", type=int, default=512, help="SCart minimum length")
     syn.add_argument("--window-max", type=int, default=4096, help="SCart maximum length")
     syn.add_argument("--trace", type=Path, help="separate audit log of token ranges per call")
@@ -117,12 +127,28 @@ def synthesize(args, model, tok):
     outputs = [p.resolve() for p in (args.out, args.trace, args.rankings) if p]
     if len(set(outputs)) != len(outputs) or args.document.resolve() in outputs:
         raise ValueError("Study pool, document and audits need distinct paths")
-    if args.rankings and (single or not args.neighbors):
+    if args.draws < 1 or args.passage_size < 1:
+        raise ValueError("Draw count and passage size must be positive")
+    profile = args.document.parent / "dataset.json"
+    dataset = args.dataset or (
+        json.loads(profile.read_text(encoding="utf-8"))["dataset"]
+        if profile.exists()
+        else "plain"
+    )
+    if dataset not in study.NEIGHBORS:
+        raise ValueError("Unsupported dataset profile")
+    neighbors = study.NEIGHBORS[dataset] if args.neighbors is None else args.neighbors
+    if args.rankings and (single or not neighbors):
         raise ValueError("Saving rankings requires linked SEB passages")
     started = time.perf_counter()
     if single:
-        if args.no_bloom or args.no_filter:
-            raise ValueError("Bloom and Dedup ablations apply only to SEB")
+        if (
+            args.no_bloom
+            or args.no_filter
+            or args.neighbors is not None
+            or args.passage_size != 512
+        ):
+            raise ValueError("Evidence, Bloom and filter settings apply only to SEB")
         groups = study.isolated(
             tok,
             doc,
@@ -132,28 +158,26 @@ def synthesize(args, model, tok):
             high=args.window_max,
         )
     else:
-        if args.scart_seeds or args.dataset:
-            raise ValueError("Seed and context profiles require --pool scart")
-        if args.draws is not None or (args.window_min, args.window_max) != (512, 4096):
+        if args.scart_seeds:
+            raise ValueError("SCart seed families require --pool scart")
+        if (args.window_min, args.window_max) != (512, 4096):
             raise ValueError("Random window settings require --pool scart or single")
         rank = None
-        if (
-            args.neighbors
-            and len(tok.encode(doc, add_special_tokens=False)) > args.passage_size
-        ):
+        if neighbors and len(tok.encode(doc, add_special_tokens=False)) > args.passage_size:
             rank = lm.Reranker(args.reranker, args.device, args.rank_batch)
         groups = study.linked_groups(
-            tok, doc, args.passage_size, rank, args.neighbors, rankings
+            tok,
+            doc,
+            args.passage_size,
+            rank,
+            neighbors,
+            rankings,
+            seed=args.seed,
+            draws=args.draws,
         )
     # Keep generation reproducible even when loading the ranker consumes randomness.
     torch.manual_seed(args.seed)
     if single:
-        profile = args.document.parent / "dataset.json"
-        dataset = args.dataset or (
-            json.loads(profile.read_text(encoding="utf-8"))["dataset"]
-            if profile.exists()
-            else "plain"
-        )
         pool, counts = study.synthesize_scart(
             groups,
             lambda *turn: lm.generate_turn(model, tok, *turn),
@@ -171,23 +195,42 @@ def synthesize(args, model, tok):
             verify=not args.no_filter,
             trace=trace,
         )
-        counts["protocol"] = "linked_passages"
-    counts["synthesis_seconds"] = time.perf_counter() - started
-    counts["seed"] = args.seed
+        counts.update(
+            protocol="linked_passages",
+            neighbors=neighbors,
+            passage_size=args.passage_size,
+            reranker=args.reranker if neighbors else None,
+            bloom=not args.no_bloom,
+            filter=not args.no_filter,
+            sampling="uniform_anchor_with_replacement",
+        )
+    if counts["attempted"] != args.draws:
+        raise RuntimeError("Unexpected synthesis attempt count")
+    counts.update(
+        seed=args.seed,
+        dataset=dataset,
+        model=args.model,
+        draws=args.draws,
+        accepted=len(pool),
+        rejected=args.draws - len(pool),
+        synthesis_seconds=time.perf_counter() - started,
+    )
     if single:
         counts["length_bounds"] = [args.window_min, args.window_max]
     if trace is not None:
         write_lines(args.trace, trace)
     if rankings is not None:
         write_lines(args.rankings, rankings)
-    print(json.dumps(counts))
     if not pool:
+        print(json.dumps(counts))
         raise SystemExit(
             "No usable study items. Check the generator output or try another seed."
         )
     write_lines(
         args.out, ({k: v for k, v in asdict(p).items() if k != "scart" or v} for p in pool)
     )
+    counts["pool_sha256"] = hashlib.sha256(args.out.read_bytes()).hexdigest()
+    print(json.dumps(counts))
 
 
 def fit(args, model, tok):
@@ -239,6 +282,11 @@ def fit(args, model, tok):
                 "slots": cache.slots,
                 "next_position": cache.next_position,
                 "items": len(pool),
+                "steps": args.steps,
+                "model": args.model,
+                "teacher_top_k": args.top_k,
+                "lr": args.lr,
+                "chunk_size": args.chunk_size,
                 "init": args.init,
                 "pool_protocol": protocol,
                 "pool_sha256": hashlib.sha256(args.study.read_bytes()).hexdigest()

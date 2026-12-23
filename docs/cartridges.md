@@ -47,7 +47,7 @@ MODEL=Qwen/Qwen3-4B-Instruct-2507
 DOC=data/lh/patient_01
 mkdir -p runs/cartridges
 cckv study "$DOC/document.txt" --model "$MODEL" --dataset longhealth \
-  --pool scart --scart-seeds five --seed 42 \
+  --pool scart --scart-seeds five --draws 250 --seed 42 \
   --out runs/cartridges/pool.jsonl --trace runs/cartridges/calls.jsonl \
   > runs/cartridges/counts.json
 cckv fit "$DOC/document.txt" --model "$MODEL" --seed 42 --init first \
@@ -61,7 +61,7 @@ cckv eval --questions "$DOC/questions.jsonl" --metric accuracy --model "$MODEL" 
 [`scripts/sweep.sh`](../scripts/sweep.sh) selects five families explicitly. Its `single` directory means one sampled context per conversation. Both `--pool single` and `--pool scart` select the same five-family method. Only `--scart-seeds generic` invokes the Appendix A.2 single-seed ablation, still with two separate chats. To compare the two prompt policies with the same attempted windows, supply a document directory, model, dataset, number of draws, seed and fresh output directory.
 
 ```bash
-bash scripts/scart_ablation.sh "$DOC" "$MODEL" longhealth 100 42 runs/ablation-42
+bash scripts/scart_ablation.sh "$DOC" "$MODEL" longhealth 250 42 runs/ablation-42
 ```
 
 The two runs share the sampled windows, initialization, training settings and evaluation questions. The script checks the window sequences before training. It prints the two scores and their difference. Report generated lengths and accepted counts as well. They can differ between the two policies. The script defaults to 4,096 steps. Set `STEPS=1` for a short functional check.
@@ -70,7 +70,7 @@ The two runs share the sampled windows, initialization, training settings and ev
 
 ## Scope of replication
 
-The default comparison follows the Contextual Cartridges design with Qwen3 or OLMo3, per-document budgets, one attempt per 512 tokens unless `--draws` is specified, and 4,096 updates with repeated 2,048-token packs. The two SCart variants share the same answer-token top-k distillation objective, optimizer and training budget as SEB. This implementation replays B in teacher forcing with the frozen model. It does not depend on a remote inference server's sparse log-probability export.
+The default comparison follows the Contextual Cartridges design with Qwen3 or OLMo3, per-document budgets, 250 attempts per document before filtering, and 4,096 updates with repeated 2,048-token packs. The two SCart variants share the same answer-token top-k distillation objective, optimizer and training budget as SEB. This implementation replays B in teacher forcing with the frozen model. It does not depend on a remote inference server's sparse log-probability export.
 
 The [original scaling experiment](https://arxiv.org/pdf/2506.06266#page=9) also studied Llama models, 64 sequences per update, 1,024-token sequences and no example reuse. Those settings are distinct from the matched sweep. To study that budget, use a corpus and a large independent pool generated with the same Llama checkpoint and tokenizer. For example, the following uses the 1,024-slot prefix size in the seed ablation. The step count is illustrative.
 

@@ -140,7 +140,7 @@ def add_commands(commands, common):
     prep.add_argument("--words", type=int, default=6)
     prep.add_argument("--separator", help="literal separator (default blank lines)")
     prep.add_argument("--out", type=Path, required=True)
-    calc = commands.add_parser("swap-rate", help="recompute Appendix A.1 from logit gaps")
+    calc = commands.add_parser("swap-rate", help="recompute Appendix A.2 from logit gaps")
     calc.add_argument("files", nargs="+", type=Path)
     test = commands.add_parser("swap", parents=[common], help="score two orders for each cache")
     test.add_argument("pair", type=Path)

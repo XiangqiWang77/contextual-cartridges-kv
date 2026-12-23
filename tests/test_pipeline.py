@@ -85,7 +85,7 @@ def test_offline_cli(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(cli.lm, "complete", lambda *a: next(responses))
     pool = tmp_path / "pool.jsonl"
-    cli.main(["study", src, *common, "--out", str(pool)])
+    cli.main(["study", src, *common, "--draws", "1", "--out", str(pool)])
     assert read_lines(pool)[0]["answer"] == "75 liters"
 
 
@@ -158,6 +158,8 @@ def test_seb_trace_from_ranked_groups(tmp_path, monkeypatch):
         [
             "study",
             str(src),
+            "--draws",
+            "2",
             "--passage-size",
             "4",
             "--no-bloom",
@@ -170,7 +172,9 @@ def test_seb_trace_from_ranked_groups(tmp_path, monkeypatch):
         ]
     )
     assert len(read_lines(pool)) == 1
-    assert read_lines(trace) == [{"ranges": [[0, 4], [4, 8]], "item": i} for i in (0, None)]
+    assert read_lines(trace) == [
+        {"anchor": 0, "ranges": [[0, 4], [4, 8]], "item": i} for i in (0, None)
+    ]
     assert read_lines(rankings) == [
         {"anchor": 0, "scores": {"1": 1}},
         {"anchor": 1, "scores": {"0": 1}},

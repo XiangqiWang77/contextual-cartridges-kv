@@ -34,7 +34,7 @@ for method in cartridges c-cart; do
     dest="$out/$side/$method"
     mkdir -p "$dest"
     python -m cckv study "$pair/$side.txt" --model "$model" --pool "$pool" \
-      --seed "$seed" --trace "$dest/calls.jsonl" --out "$dest/pool.jsonl" > "$dest/counts.json"
+      --draws 250 --seed "$seed" --trace "$dest/calls.jsonl" --out "$dest/pool.jsonl" > "$dest/counts.json"
     python -m cckv fit "$pair/$side.txt" --model "$model" --init "$init" --seed "$seed" \
       --study "$dest/pool.jsonl" --expect-pool "$pool" --rho 0.15 --steps 4096 --pack 2048 \
       --out "$dest/z.safetensors" > "$dest/train.jsonl"

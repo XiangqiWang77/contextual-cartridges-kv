@@ -7,7 +7,7 @@ from pathlib import Path
 from statistics import mean, median
 
 from .evaluate import read_lines
-from .report import BUDGETS, validate_scart
+from .report import BUDGETS, validate_sweep
 from .seeds import PROTOCOL
 
 HORIZONS = (64, 128, 256, 512, 1024, 2048)
@@ -57,9 +57,8 @@ def matched_report(roots, pool):
     for root in roots:
         for budget in BUDGETS:
             folder = root / "42" / pool / budget
-            if pool == "single":
-                for method in ("first", "am"):
-                    validate_scart(folder / method)
+            for method in ("first", "am"):
+                validate_sweep(folder / method)
             pairs.append(
                 convergence(*(read_lines(folder / m / "train.jsonl") for m in ("first", "am")))
             )
@@ -75,7 +74,7 @@ def matched_report(roots, pool):
 
 
 def across_settings(reports):
-    """Figure 7 and Table 3. One file per model/task. Average equally within each seed."""
+    """Figure 8 and Table 1. One file per model/task. Average equally within each seed."""
     from scipy.stats import ttest_ind
 
     cells = []

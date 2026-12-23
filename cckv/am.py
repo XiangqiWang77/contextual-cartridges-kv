@@ -1,4 +1,4 @@
-"""Algorithm 1, steps 1–8. Each independent prefill uses absolute RoPE positions."""
+"""Algorithm 1, steps 1–12. Each independent prefill uses absolute RoPE positions."""
 
 import math
 from contextlib import ExitStack
@@ -43,7 +43,7 @@ def fit_head(q, k, v, keep, block=512):
     keys, values = k.float(), v.float()
     mass = keys.new_zeros(n)
     targets = []
-    # Eq. (5) uses unmasked within-chunk weights. The LM prefill remains causal.
+    # Section 3.2 uses unmasked within-chunk weights. The LM prefill remains causal.
     for rows in q.split(block):
         weights = (rows @ keys.T).softmax(dim=-1)
         mass.add_(weights.sum(dim=0))

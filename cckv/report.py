@@ -7,19 +7,25 @@ import random
 from pathlib import Path
 from statistics import mean, stdev
 
-from . import seeds
+from . import seeds, study
 from .evaluate import read_lines, score
 
 BUDGETS = ("0.05", "0.10", "0.15", "0.20")
 
 
-def validate_scart(folder):
-    """Verify that both initializations, at every budget, consumed the same new pool."""
+def _manifest(folder):
     base = folder.parent.parent
     with (folder / "train.jsonl").open(encoding="utf-8") as f:
         header = json.loads(f.readline())
     counts = json.loads((base / "counts.json").read_text(encoding="utf-8"))
     digest = hashlib.sha256((base / "pool.jsonl").read_bytes()).hexdigest()
+    return header, counts, digest
+
+
+def validate_scart(folder):
+    """Verify that both initializations, at every budget, consumed the same new pool."""
+    base = folder.parent.parent
+    header, counts, digest = _manifest(folder)
     if (
         header.get("pool_protocol") != seeds.PROTOCOL
         or counts.get("protocol") != seeds.PROTOCOL
@@ -30,6 +36,48 @@ def validate_scart(folder):
         or header["rho"] != float(folder.parent.name)
     ):
         raise ValueError("Missing or mismatched five-family SCart run. Regenerate and refit.")
+    return header, counts, digest
+
+
+def validate_sweep(folder):
+    """Check the paper sweep before mixing runs from different pools and budgets."""
+    base = folder.parent.parent
+    header, counts, digest = (
+        validate_scart(folder) if base.name == "single" else _manifest(folder)
+    )
+    seed = int(base.parent.name)
+    pool = base / "pool.jsonl"
+    with pool.open(encoding="utf-8") as f:
+        kept = sum(bool(line.strip()) for line in f)
+    if not (
+        counts.get("draws") == counts.get("attempted") == study.DRAWS
+        and counts.get("accepted") == header.get("items") == kept > 0
+        and counts.get("rejected") == study.DRAWS - kept
+        and counts.get("pool_sha256") == header.get("pool_sha256") == digest
+        and counts.get("model") == header.get("model")
+        and counts.get("seed") == header.get("seed") == seed
+        and header.get("rho") == float(folder.parent.name)
+        and header.get("init") == folder.name
+        and header.get("steps") == 4096
+        and header.get("pack") == 2048
+        and header.get("packs_per_step") == 1
+        and header.get("reuse")
+        and not header.get("truncate_answer")
+    ):
+        raise ValueError(f"Expected the 250-draw, 4096-update paper sweep at {folder}")
+    if base.name == "single":
+        if counts.get("length_bounds") != [512, 4096]:
+            raise ValueError("Expected uniform 512–4096 windows")
+    elif not (
+        base.name == "seb"
+        and counts.get("protocol") == header.get("pool_protocol") == "linked_passages"
+        and counts.get("sampling") == "uniform_anchor_with_replacement"
+        and counts.get("neighbors") in (3, 4)
+        and counts.get("passage_size") == 512
+        and counts.get("bloom")
+        and counts.get("filter")
+    ):
+        raise ValueError(f"Expected the full SEB protocol at {folder}")
 
 
 def summarize(paths, metric, pool, init, draws=2000, seed=42):
@@ -37,8 +85,7 @@ def summarize(paths, metric, pool, init, draws=2000, seed=42):
         rows = []
         for root in paths:
             folder = root / str(trial) / pool / budget / init
-            if pool == "single":
-                validate_scart(folder)
+            validate_sweep(folder)
             rows.extend(read_lines(folder / "predictions.jsonl"))
         return rows
 
@@ -65,6 +112,7 @@ def summarize(paths, metric, pool, init, draws=2000, seed=42):
         "init": init,
         "metric": metric,
         "questions": n,
+        "candidates_per_document": study.DRAWS,
         "seeds_at_10pct": scores,
         "mean_at_10pct": mean(scores),
         "sd_at_10pct": stdev(scores),
